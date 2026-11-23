@@ -17,56 +17,84 @@ limitations under the License.
 package v1
 
 import (
+	corev1 "k8s.io/api/core/v1"
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
 )
 
-// PostgresClusterLabel is put on every Droplet a PostgresCluster creates.
-// Its value is the PostgresCluster name.
-const PostgresClusterLabel = "webapp.ferh6t.github.io/postgrescluster"
+// Labels the operator and Patroni put on a cluster's pods and objects.
+const (
+	// PostgresClusterLabel holds the PostgresCluster name. Patroni uses it as
+	// its scope label to find the members of one cluster.
+	PostgresClusterLabel = "webapp.ferh6t.github.io/postgrescluster"
+	// RoleLabel is set by Patroni on every pod: RolePrimary or RoleReplica.
+	RoleLabel = "webapp.ferh6t.github.io/role"
+	// RolePrimary marks the pod that accepts writes.
+	RolePrimary = "primary"
+	// RoleReplica marks a pod that streams from the primary.
+	RoleReplica = "replica"
+)
 
 // Phases reported in PostgresCluster status.phase.
 const (
-	PostgresPhaseProvisioning  = "Provisioning"
-	PostgresPhaseInstalling    = "Installing"
-	PostgresPhaseBootstrapping = "Bootstrapping"
-	PostgresPhaseRunning       = "Running"
-	PostgresPhaseScaling       = "Scaling"
-	PostgresPhaseDegraded      = "Degraded"
+	PostgresPhaseCreating = "Creating"
+	PostgresPhaseRunning  = "Running"
+	PostgresPhaseScaling  = "Scaling"
+	PostgresPhaseDegraded = "Degraded"
 )
 
-// PostgresClusterSpec defines a highly available PostgreSQL cluster on
-// DigitalOcean Droplets. Every Droplet runs etcd, Patroni and PostgreSQL:
-// the etcd members form one cluster, and Patroni uses it to elect the primary.
+// PostgresStorage describes the volume of every member.
+type PostgresStorage struct {
+	// size of each member's volume.
+	// +optional
+	// +kubebuilder:default="1Gi"
+	Size *resource.Quantity `json:"size,omitempty"`
+
+	// storageClassName of the volumes. Uses the cluster default when empty.
+	// +optional
+	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="storageClassName is immutable"
+	StorageClassName *string `json:"storageClassName,omitempty"`
+}
+
+// PostgresClusterSpec defines a highly available PostgreSQL cluster running
+// in pods. Every pod runs Patroni and PostgreSQL; Patroni uses the
+// Kubernetes API to elect the primary, and the others stream from it.
 type PostgresClusterSpec struct {
-	// replicas is the number of Droplets (cluster members). It must be odd so
-	// etcd keeps a quorum when one member is down. Change it only while the
-	// cluster is Running: new members are added one at a time, and removed
-	// members go highest number first, after the primary has moved away.
+	// replicas is the number of pods (cluster members). Scale with
+	// `kubectl scale postgrescluster <name> --replicas=N`. When scaling down
+	// would remove the primary, the primary moves to a remaining member first.
 	// +optional
 	// +kubebuilder:default=3
 	// +kubebuilder:validation:Minimum=1
-	// +kubebuilder:validation:Maximum=7
-	// +kubebuilder:validation:XValidation:rule="self % 2 == 1",message="replicas must be odd so etcd keeps a quorum"
+	// +kubebuilder:validation:Maximum=16
 	Replicas int32 `json:"replicas,omitempty"`
 
-	// postgresVersion is the PostgreSQL major version to install.
+	// postgresVersion is the PostgreSQL major version.
 	// +optional
 	// +kubebuilder:default="16"
 	// +kubebuilder:validation:Enum="14";"15";"16";"17"
 	// +kubebuilder:validation:XValidation:rule="self == oldSelf",message="postgresVersion is immutable"
 	PostgresVersion string `json:"postgresVersion,omitempty"`
 
-	// droplet describes every Droplet of the cluster. Each one is named
-	// <cluster-name>-<index>. spec.name and spec.userData are ignored: the
-	// controller sets cloud-init itself to install its SSH key.
-	// The image must be Ubuntu 24.04 (ubuntu-24-04-x64).
-	// +required
-	Droplet DropletSpec `json:"droplet"`
+	// image runs Patroni and PostgreSQL. Defaults to the operator's
+	// --postgres-image flag with postgresVersion as the tag, e.g.
+	// operator-postgres:16. Build it with `make db-image`.
+	// +optional
+	Image string `json:"image,omitempty"`
 
-	// allowedSourceRanges are the CIDRs allowed to connect to PostgreSQL with a
-	// password. Defaults to the DigitalOcean private network (10.0.0.0/8).
-	// Add "0.0.0.0/0" to allow connections from anywhere.
+	// storage of each member.
+	// +optional
+	// +kubebuilder:default={}
+	Storage PostgresStorage `json:"storage,omitempty"`
+
+	// resources of the PostgreSQL container.
+	// +optional
+	Resources corev1.ResourceRequirements `json:"resources,omitempty"`
+
+	// allowedSourceRanges are the CIDRs allowed to connect to PostgreSQL with
+	// a password. Defaults to everywhere, since PostgreSQL is only reachable
+	// inside the Kubernetes cluster unless you expose it.
 	// +optional
 	// +listType=set
 	// +kubebuilder:validation:MaxItems=32
@@ -75,68 +103,66 @@ type PostgresClusterSpec struct {
 	AllowedSourceRanges []string `json:"allowedSourceRanges,omitempty"`
 }
 
-// PostgresMember is one Droplet of the cluster, as seen by the controller
-// and reported by Patroni.
+// PostgresMember is one pod of the cluster, as reported by Patroni.
 type PostgresMember struct {
-	// name of the member, equal to its Droplet name.
+	// name of the pod.
 	// +required
 	Name string `json:"name"`
 
-	// publicIPv4 is the address the controller connects to over SSH.
-	// +optional
-	PublicIPv4 string `json:"publicIPv4,omitempty"`
-
-	// privateIPv4 is the address etcd, Patroni and replication use.
-	// +optional
-	PrivateIPv4 string `json:"privateIPv4,omitempty"`
-
-	// role reported by Patroni: leader, replica, sync_standby.
+	// role reported by Patroni: primary or replica.
 	// +optional
 	Role string `json:"role,omitempty"`
 
-	// state reported by Patroni: running, streaming, starting, stopped.
+	// state reported by Patroni: running, streaming, starting, stopped, ...
 	// +optional
 	State string `json:"state,omitempty"`
 
-	// lagBytes is the replication lag in bytes. Empty for the leader.
+	// ready is whether the pod passes its readiness probe.
+	// +optional
+	Ready bool `json:"ready"`
+
+	// podIP of the pod.
+	// +optional
+	PodIP string `json:"podIP,omitempty"`
+
+	// node the pod runs on.
+	// +optional
+	Node string `json:"node,omitempty"`
+
+	// lagBytes is how far the member's WAL position is behind the primary's.
+	// Empty for the primary and while unknown.
 	// +optional
 	LagBytes *int64 `json:"lagBytes,omitempty"`
 
-	// timeline is the PostgreSQL timeline Patroni reports. It goes up by one
-	// on every failover.
+	// timeline is the PostgreSQL timeline. It goes up by one on every failover.
 	// +optional
 	Timeline int64 `json:"timeline,omitempty"`
-
-	// etcdHealthy is whether this member's etcd answered the last health check.
-	// Empty until etcd has been checked.
-	// +optional
-	EtcdHealthy *bool `json:"etcdHealthy,omitempty"`
-
-	// hostKey is the SHA256 fingerprint of the Droplet's SSH host key, recorded
-	// on first connect. Later connections must present the same key.
-	// +optional
-	HostKey string `json:"hostKey,omitempty"`
 }
 
 // PostgresClusterStatus defines the observed state of PostgresCluster.
 type PostgresClusterStatus struct {
-	// phase is a short summary: Provisioning, Installing, Bootstrapping,
-	// Running, Scaling or Degraded.
+	// phase is a short summary: Creating, Running, Scaling or Degraded.
 	// +optional
 	Phase string `json:"phase,omitempty"`
 
-	// primary is the name of the member that currently accepts writes.
+	// primary is the name of the pod that currently accepts writes.
 	// +optional
 	Primary string `json:"primary,omitempty"`
 
-	// readyMembers is the number of members PostgreSQL reports as running.
+	// readyMembers is the number of healthy members: the primary, and the
+	// replicas streaming from it. A replica that runs but does not stream yet
+	// is not counted, since it would miss writes if it took over.
 	// +optional
 	ReadyMembers int32 `json:"readyMembers"`
 
-	// runningReplicas is spec.replicas the last time every member was
-	// running. While it differs from spec.replicas the cluster is scaling.
+	// runningReplicas is spec.replicas the last time every member was ready.
+	// While it differs from spec.replicas the cluster is scaling.
 	// +optional
 	RunningReplicas int32 `json:"runningReplicas,omitempty"`
+
+	// selector is the label selector of the pods, for the scale subresource.
+	// +optional
+	Selector string `json:"selector,omitempty"`
 
 	// members of the cluster.
 	// +optional
@@ -144,19 +170,18 @@ type PostgresClusterStatus struct {
 	// +listMapKey=name
 	Members []PostgresMember `json:"members,omitempty"`
 
-	// lastHealthCheck is when the controller last checked etcd and Patroni.
-	// +optional
-	LastHealthCheck *metav1.Time `json:"lastHealthCheck,omitempty"`
-
-	// credentialsSecret is the Secret holding the PostgreSQL passwords
-	// (keys: username, password, replication-password).
+	// credentialsSecret is the Secret holding the passwords (keys: username,
+	// password, replication-password, patroni-password).
 	// +optional
 	CredentialsSecret string `json:"credentialsSecret,omitempty"`
 
-	// sshSecret is the Secret holding the SSH key the controller uses to
-	// reach the Droplets (type kubernetes.io/ssh-auth).
+	// primaryService is the Service that always points at the primary.
 	// +optional
-	SSHSecret string `json:"sshSecret,omitempty"`
+	PrimaryService string `json:"primaryService,omitempty"`
+
+	// replicasService is the Service that points at the ready replicas.
+	// +optional
+	ReplicasService string `json:"replicasService,omitempty"`
 
 	// observedGeneration is the most recent generation the controller acted on.
 	// +optional
@@ -173,7 +198,7 @@ type PostgresClusterStatus struct {
 
 // +kubebuilder:object:root=true
 // +kubebuilder:subresource:status
-// +kubebuilder:subresource:scale:specpath=.spec.replicas,statuspath=.status.readyMembers
+// +kubebuilder:subresource:scale:specpath=.spec.replicas,statuspath=.status.readyMembers,selectorpath=.status.selector
 // +kubebuilder:resource:scope=Namespaced,shortName=pgc
 // +kubebuilder:printcolumn:name="Members",type=integer,JSONPath=`.spec.replicas`
 // +kubebuilder:printcolumn:name="Ready",type=integer,JSONPath=`.status.readyMembers`
@@ -182,8 +207,7 @@ type PostgresClusterStatus struct {
 // +kubebuilder:printcolumn:name="Phase",type=string,JSONPath=`.status.phase`
 // +kubebuilder:printcolumn:name="Age",type=date,JSONPath=`.metadata.creationTimestamp`
 
-// PostgresCluster runs a Patroni-managed PostgreSQL cluster, backed by etcd,
-// on DigitalOcean Droplets.
+// PostgresCluster runs a Patroni-managed PostgreSQL cluster in pods.
 type PostgresCluster struct {
 	metav1.TypeMeta `json:",inline"`
 

@@ -62,6 +62,7 @@ func main() {
 	var enableLeaderElection bool
 	var probeAddr string
 	var uiAddr string
+	var postgresImage string
 	var secureMetrics bool
 	var enableHTTP2 bool
 	var tlsOpts []func(*tls.Config)
@@ -69,6 +70,8 @@ func main() {
 		"Use :8443 for HTTPS or :8080 for HTTP, or leave as 0 to disable the metrics service.")
 	flag.StringVar(&probeAddr, "health-probe-bind-address", ":8081", "The address the probe endpoint binds to.")
 	flag.StringVar(&uiAddr, "ui-bind-address", ":8082", "The address the dashboard binds to. Use 0 to disable it.")
+	flag.StringVar(&postgresImage, "postgres-image", "operator-postgres",
+		"Image repository for PostgreSQL pods when a PostgresCluster sets no spec.image. The tag is spec.postgresVersion.")
 	flag.BoolVar(&enableLeaderElection, "leader-elect", false,
 		"Enable leader election for controller manager. "+
 			"Enabling this will ensure there is only one active controller manager.")
@@ -186,18 +189,11 @@ func main() {
 	}
 
 	tracker := ui.NewTracker()
-	if err := (&controller.DropletReconciler{
-		Client:  mgr.GetClient(),
-		Scheme:  mgr.GetScheme(),
-		Tracker: tracker,
-	}).SetupWithManager(mgr); err != nil {
-		setupLog.Error(err, "Failed to create controller", "controller", "droplet")
-		os.Exit(1)
-	}
 	if err := (&controller.PostgresClusterReconciler{
-		Client:  mgr.GetClient(),
-		Scheme:  mgr.GetScheme(),
-		Tracker: tracker,
+		Client:       mgr.GetClient(),
+		Scheme:       mgr.GetScheme(),
+		DefaultImage: postgresImage,
+		Tracker:      tracker,
 	}).SetupWithManager(mgr); err != nil {
 		setupLog.Error(err, "Failed to create controller", "controller", "postgrescluster")
 		os.Exit(1)

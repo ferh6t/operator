@@ -1,9 +1,9 @@
 # operator
 
-A Kubernetes operator that runs **highly available PostgreSQL on DigitalOcean**.
-Apply one `PostgresCluster` object and the operator creates the Droplets, installs
-**etcd**, **Patroni** and **PostgreSQL** on each of them, bootstraps the cluster,
-and keeps reporting which member is the primary.
+A Kubernetes operator that runs **highly available PostgreSQL in pods**.
+Apply one `PostgresCluster` object and the operator runs a StatefulSet in which every
+pod runs **Patroni** and **PostgreSQL**. Patroni uses the Kubernetes API to elect the
+primary, so there is no etcd to run. Scale it like any other workload with `kubectl scale`.
 
 ```yaml
 apiVersion: webapp.ferh6t.github.io/v1
@@ -13,88 +13,81 @@ metadata:
 spec:
   replicas: 3
   postgresVersion: "16"
-  droplet:
-    region: fra1
-    size: s-1vcpu-2gb-intel
-    image: ubuntu-24-04-x64
-    tokenSecretRef:
-      name: digitalocean-token
+  storage:
+    size: 1Gi
 ```
 
 ```console
 $ kubectl get pgc
 NAME   MEMBERS   READY   PRIMARY   VERSION   PHASE     AGE
-pg     3         3       pg-0      16        Running   6m
+pg     3         3       pg-2      16        Running   28s
+
+$ kubectl scale pgc pg --replicas=5
 ```
 
 ## Features
 
-- **One object, whole cluster.** Droplets, SSH key, passwords, etcd cluster, Patroni and PostgreSQL are all created from a `PostgresCluster`.
-- **Automatic failover.** Patroni elects a new primary through etcd when the primary dies.
-- **Self-healing members.** A destroyed Droplet is recreated, swapped into etcd and cloned from the current primary.
-- **Scaling.** `make scale REPLICAS=5` adds or removes members one at a time without losing quorum or the primary.
+- **One object, whole cluster.** StatefulSet, volumes, Services, passwords, Patroni config and RBAC are all created from a `PostgresCluster`.
+- **Automatic failover.** When the primary pod dies, Patroni promotes a replica in seconds and the `pg-primary` Service follows it.
+- **Scaling with `kubectl scale`.** The scale subresource is supported. Scaling down never removes the primary: it is moved to a remaining replica first.
+- **Stable endpoints.** `pg-primary` for writes, `pg-replicas` for reads.
 - **Planned switchover.** `make switchover CANDIDATE=pg-2` moves the primary safely.
-- **Truthful health.** Every member's PostgreSQL role, state, replication lag, timeline and etcd health in `status`, refreshed every 30 seconds.
-- **Live dashboard** on http://localhost:8082.
-- **Connect from your laptop** with `make db-forward`, without opening PostgreSQL to the internet.
+- **Truthful health.** Every pod's role, state, replication lag and timeline in `status`, updated as Patroni reports changes.
+- **Live dashboard** on port 8082.
 
 ## Architecture
 
 ```mermaid
 flowchart TB
-  subgraph k8s["Kubernetes (k3d)"]
-    PGC["PostgresCluster pg<br/><i>postgrescluster controller</i>"]
-    D["Droplet pg-0 … pg-N<br/><i>droplet controller</i>"]
-    S["Secrets<br/>pg-ssh, pg-credentials"]
-    P["Deployment pg-primary-proxy<br/>+ Service pg-primary :5432"]
-    UI["Dashboard :8082"]
-    PGC -- owns --> D
-    PGC -- owns --> S
-    PGC -- owns --> P
+  PGC["PostgresCluster pg<br/><i>postgrescluster controller</i>"]
+  subgraph ns["Namespace"]
+    STS["StatefulSet pg<br/>pods pg-0 … pg-N, one PVC each"]
+    P0["pg-0<br/>Patroni · PostgreSQL"]
+    P1["pg-1<br/>Patroni · PostgreSQL"]
+    SP["Service pg-primary :5432"]
+    SR["Service pg-replicas :5432"]
+    CM["ConfigMaps pg-leader, pg-config<br/><i>Patroni's leader lock</i>"]
+    S["Secret pg-credentials<br/>ConfigMap pg-patroni<br/>ServiceAccount + Role pg"]
   end
-  subgraph vpc["DigitalOcean VPC"]
-    M0["pg-0<br/>etcd · Patroni · PostgreSQL"]
-    M1["pg-1<br/>etcd · Patroni · PostgreSQL"]
-    M2["pg-2<br/>etcd · Patroni · PostgreSQL"]
-    M0 <-->|"etcd peers, replication<br/>(private IPs)"| M1
-    M1 <--> M2
-  end
-  D -- "DigitalOcean API" --> vpc
-  PGC -- "SSH (public IPs)" --> vpc
-  P -- "SSH tunnel to primary" --> vpc
+  PGC -- owns --> STS
+  PGC -- owns --> S
+  PGC -- owns --> SP
+  PGC -- owns --> SR
+  STS --> P0
+  STS --> P1
+  P0 -- "replication" --> P1
+  P0 -. "leader lock, role label" .-> CM
+  SP -- "role=primary" --> P0
+  SR -- "role=replica" --> P1
 ```
 
-Two controllers share the work:
+Patroni keeps the leader lock in a ConfigMap. Whoever holds it is the primary, and Patroni labels
+every pod with its role (`webapp.ferh6t.github.io/role: primary` or `replica`). The Services select
+pods by that label, so clients follow a failover without the operator doing anything. Patroni also
+writes each member's state into the pod's `status` annotation; the operator reads it into
+`PostgresCluster` status.
 
-| Controller | Watches | Does |
-|---|---|---|
-| `droplet` | `Droplet` | Creates, tracks and deletes one real DigitalOcean server. A finalizer makes sure the server is deleted when the object is. |
-| `postgrescluster` | `PostgresCluster` | Creates its `Droplet`s, then installs and configures every member over SSH, manages etcd membership, starts Patroni and reports health. |
+The operator itself:
 
-Every member runs all three components. The etcd members form one cluster; Patroni
-uses it to hold the leader lock, so exactly one member accepts writes and the others
-stream from it.
+- creates the `<name>-credentials` Secret (passwords generated once, never changed), Patroni's config
+  in `<name>-patroni`, a ServiceAccount, Role and RoleBinding for Patroni, the Services, and the StatefulSet;
+- moves the primary away before a scale-down would remove its pod;
+- restarts the pods (rolling) when the Patroni config changes, e.g. `allowedSourceRanges`;
+- on deletion, stops the pods and deletes the ConfigMaps Patroni created, so a new cluster with the
+  same name starts clean. Everything else is owned by the cluster and deleted by Kubernetes.
 
-### How a cluster comes up
-
-Each reconcile re-checks every step and continues from the first unfinished one.
-
-| Phase | What happens |
+| Phase | Meaning |
 |---|---|
-| `Provisioning` | Generate `<name>-ssh` (ed25519 key) and `<name>-credentials` (passwords). Create the Droplets; cloud-init adds the controller's public key. Wait until all are active with public and private IPs. |
-| `Installing` | Over SSH, install `postgresql-<version>`, `patroni`, `etcd` from the PostgreSQL apt repository. Long steps run on the Droplet as a `systemd-run` unit, so a reconcile never blocks for minutes. |
-| `Bootstrapping` | Write `/etc/default/etcd` and `/etc/patroni/config.yml` with every member's private IP, start etcd, wait for etcd quorum, start Patroni. The first member to take the leader lock runs `initdb`; the others clone it. |
-| `Running` | Every member is running and every etcd member is healthy. Health is checked every 30 seconds. |
-| `Scaling` | `spec.replicas` changed; members are being added or removed. The database keeps serving. |
-| `Degraded` | Something is wrong after the cluster has run; the `Available` and `Degraded` conditions say what. |
+| `Creating` | Pods are starting, Patroni is bootstrapping, or replicas are cloning. |
+| `Running` | Every member is ready and every replica streams from the primary. |
+| `Scaling` | `spec.replicas` changed; members are joining or leaving. The database keeps serving. |
+| `Degraded` | Something is wrong after the cluster has run. `Available` says whether the primary still serves. |
 
 ## Quick start
 
 ### Prerequisites
 
 - Docker, [k3d](https://k3d.io), `kubectl`, Go 1.26+
-- `jq` and `envsubst` (`brew install jq gettext`)
-- A DigitalOcean account and an [API token](https://cloud.digitalocean.com/account/api/tokens)
 
 ### 1. Create a local cluster
 
@@ -104,14 +97,15 @@ k3d cluster create --config cluster/cluster.yml
 
 This maps the dashboard to `localhost:8082`.
 
-### 2. Configure DigitalOcean access
+### 2. Build the PostgreSQL image
 
 ```sh
-cp .env.example .env
-# edit .env: set DO_TOKEN, and optionally DO_SSH_KEYS with your own key fingerprints
+make db-image                 # operator-postgres:16, loaded into the k3d cluster
+make db-image PG_VERSION=17   # for postgresVersion "17"
 ```
 
-`.env` is git-ignored. `DO_SSH_KEYS` is only for logging in yourself; the operator uses its own generated key.
+The image (`images/postgres/Dockerfile`) is the official `postgres` image plus Patroni. On another
+cluster, push it to a registry and set `--postgres-image` on the operator, or `spec.image` per cluster.
 
 ### 3. Build and deploy the operator
 
@@ -133,70 +127,52 @@ make apply-postgrescluster-sample
 kubectl get pgc pg -w
 ```
 
-The cluster reaches `Running` about 5 minutes after the Droplets boot. Open http://localhost:8082 to watch it.
+The cluster reaches `Running` in about 30 seconds.
 
 ### 5. Connect
 
+From inside the cluster, use the Service `pg-primary` (writes) or `pg-replicas` (reads), port 5432,
+user `postgres`. The `pg-credentials` Secret holds `host`, `port`, `username` and `password`, so an app
+can load it with `envFrom`.
+
+From your laptop:
+
 ```sh
 make db-forward          # keep it running
-```
-
-In another terminal:
-
-```sh
 kubectl get secret pg-credentials -o jsonpath='{.data.password}' | base64 -d | pbcopy
 psql "host=localhost port=15432 user=postgres dbname=postgres"
 ```
-
-In **pgAdmin**, register a server with host `localhost` (or `127.0.0.1`), port `15432`,
-database `postgres`, user `postgres`, and the password above. No SSH tunnel settings are needed.
 
 ## Operations
 
 | Task | Command |
 |---|---|
-| Watch a cluster | `kubectl get pgc pg -w`, or http://localhost:8082 |
-| Scale to 5 members | `make scale REPLICAS=5` (or `kubectl scale pgc pg --replicas=5`) |
+| Watch a cluster | `kubectl get pgc pg -w`, or the dashboard |
+| Scale to 5 members | `kubectl scale pgc pg --replicas=5` (or `make scale REPLICAS=5`) |
 | Move the primary | `make switchover CANDIDATE=pg-2` (omit `CANDIDATE` to let Patroni pick) |
-| Show members without changing anything | `make switchover CHECK_ONLY=1` |
+| Show members | `make switchover CHECK_ONLY=1`, or `kubectl exec pg-0 -- patronictl -c /etc/patroni/patroni.yml list` |
 | Connect from your laptop | `make db-forward` (`PORT=` to change the local port) |
-| Get the password | `kubectl get secret pg-credentials -o jsonpath='{.data.password}' \| base64 -d` |
-| Log in to a member | `kubectl get secret pg-ssh -o jsonpath='{.data.ssh-privatekey}' \| base64 -d > ~/.ssh/pg && chmod 600 ~/.ssh/pg`, then `ssh -i ~/.ssh/pg root@<public IP>` |
+| Open psql in a member | `kubectl exec -it pg-0 -- psql -U postgres` |
+| Delete a cluster | `kubectl delete pgc pg` (**deletes its data**) |
 | Delete everything and start over | `make undeploypg` |
 
-All targets take `CLUSTER=` (default `pg`) and `NAMESPACE=` (default `default`).
+All `make` targets take `CLUSTER=` (default `pg`) and `NAMESPACE=` (default `default`).
 
 ### Scaling
 
-`replicas` must be odd (1, 3, 5 or 7) so etcd always has a clear majority. Scale only a `Running` cluster.
+- **Up:** the StatefulSet gets more pods; each one is cloned by Patroni from the primary and starts streaming.
+- **Down:** the StatefulSet removes the highest-numbered pods. If the primary is among them, the operator
+  first asks Patroni to switch over to the most caught-up remaining replica that is streaming, and only
+  then shrinks the StatefulSet. A removed member's volume is deleted with it.
 
-- **Up:** new Droplets are created and installed, then added to etcd **one at a time**; each joins
-  the running etcd cluster and is cloned by Patroni from the primary.
-- **Down:** members leave **highest number first**, one per reconcile. If the member is the primary,
-  Patroni first hands over to the most caught-up replica. The member is removed from etcd only if
-  the rest keep a quorum, then its Droplet is deleted.
+### Failover
 
-### Failover and replaced members
+Deleting or losing the primary pod: Patroni on it shuts PostgreSQL down, releases the leader lock, and a
+streaming replica takes over within seconds. If the pod or its node dies without a clean shutdown, a
+replica takes over once the lock expires (30 seconds). The StatefulSet recreates the pod, which rejoins as
+a replica (using `pg_rewind` if needed).
 
-If the primary dies, Patroni promotes a replica within about 30 seconds; the status, the dashboard and
-the `pg-primary` proxy follow it. If a Droplet is destroyed, the Droplet controller creates a new server
-under the same name. The cluster controller removes the dead etcd member, adds the new one, configures it
-to join, and Patroni clones it from the primary.
-
-A 3-member cluster survives **one** lost member at a time. Losing two before the first is back
-loses etcd quorum: Patroni then cannot elect a primary, and the status says `EtcdQuorumLost`.
-Recover by restarting etcd on a surviving member with `--force-new-cluster`; the controller then adds the
-others back one at a time.
-
-### Tearing down
-
-```sh
-make undeploypg
-```
-
-Deletes every `PostgresCluster` and `Droplet`, **waits until their DigitalOcean servers are gone**, then
-undeploys the operator. Prefer it over `make undeploy`: the Droplet finalizers need the running controller
-to delete the servers, so removing the controller first leaves servers running and billed.
+Replication is asynchronous: if the primary crashes, writes it had not yet sent to a replica can be lost.
 
 ## API reference
 
@@ -204,66 +180,61 @@ to delete the servers, so removing the controller first leaves servers running a
 
 | Spec field | Default | Notes |
 |---|---|---|
-| `replicas` | `3` | Odd, 1–7. Changing it scales the cluster. |
-| `postgresVersion` | `"16"` | `14`, `15`, `16` or `17`. Immutable. |
-| `droplet` | required | Same fields as a `Droplet` spec. `name` and `userData` are ignored. The image must be `ubuntu-24-04-x64`. |
-| `allowedSourceRanges` | `10.0.0.0/8` | CIDRs allowed to log in with a password. Members always reach each other. |
+| `replicas` | `3` | 1–16 pods. Changed by `kubectl scale`. |
+| `postgresVersion` | `"16"` | `14`, `15`, `16` or `17`. Immutable. Picks the image tag. |
+| `image` | `<--postgres-image>:<postgresVersion>` | Image with PostgreSQL and Patroni. |
+| `storage.size` | `1Gi` | Volume of each member. |
+| `storage.storageClassName` | cluster default | Immutable. |
+| `resources` | none | Requests and limits of the PostgreSQL container. |
+| `allowedSourceRanges` | everywhere | CIDRs allowed to log in with a password. Changing it restarts the pods. |
 
 | Status field | Meaning |
 |---|---|
-| `phase` | `Provisioning`, `Installing`, `Bootstrapping`, `Running`, `Scaling` or `Degraded` |
-| `primary` | Member that accepts writes |
-| `readyMembers` | Members whose PostgreSQL is running |
-| `members[]` | Per member: public and private IP, role, state, lag in bytes, timeline, etcd health, pinned SSH host key |
-| `lastHealthCheck` | When etcd and Patroni were last asked |
-| `credentialsSecret`, `sshSecret` | Names of the generated Secrets |
+| `phase` | `Creating`, `Running`, `Scaling` or `Degraded` |
+| `primary` | Pod that accepts writes |
+| `readyMembers` | The primary plus the replicas streaming from it |
+| `members[]` | Per pod: role, state, ready, pod IP, node, lag in bytes, timeline |
+| `credentialsSecret`, `primaryService`, `replicasService` | Names of the generated objects |
 | `conditions` | `Available`, `Progressing`, `Degraded`, `Initialized` |
 
-Objects the operator creates for a cluster `pg`, all owned by it and deleted with it:
+Objects the operator creates for a cluster `pg`:
 
 | Object | Purpose |
 |---|---|
-| `Droplet` `pg-0` … `pg-N` | The servers |
-| `Secret` `pg-ssh` | The controller's SSH key (`kubernetes.io/ssh-auth`) |
-| `Secret` `pg-credentials` | `username`, `password`, `replication-password` |
-| `Deployment` `pg-primary-proxy` | SSH tunnel to the current primary |
-| `Service` `pg-primary` | Port 5432 of the primary, for clients in the cluster and `make db-forward` |
-
-### Droplet (`do`)
-
-One DigitalOcean server. Field names follow the [DigitalOcean API](https://docs.digitalocean.com/reference/api/api-reference/#operation/droplets_create):
-`region`, `size`, `image`, `sshKeys`, `backups`, `ipv6`, `monitoring`, `vpcUUID`, `userData`, `tags`,
-`volumes`, and `tokenSecretRef` (the Secret holding the API token). Its status carries the server ID,
-state and addresses; a `<name>-info` ConfigMap holds the same for other apps.
+| `StatefulSet` `pg`, pods `pg-0` … `pg-N`, PVCs `data-pg-N` | The members |
+| `Service` `pg-primary` | Port 5432 of the primary |
+| `Service` `pg-replicas` | Port 5432 of the replicas |
+| `Service` `pg-pods` | Headless; stable DNS names for the pods |
+| `Secret` `pg-credentials` | `username`, `password`, `replication-password`, `patroni-password`, `host`, `port` |
+| `ConfigMap` `pg-patroni` | Patroni's config file |
+| `ServiceAccount`, `Role`, `RoleBinding` `pg` | Lets Patroni manage its ConfigMaps and label pods |
+| `ConfigMap`s `pg-leader`, `pg-config`, … | Created by Patroni; deleted by the operator's finalizer |
 
 ## Dashboard
 
 The controller serves a dashboard on port 8082 (`--ui-bind-address`, `0` to disable). With the k3d config
-above it is at http://localhost:8082. It shows every cluster's phase, primary, etcd health and last
-health check, a table of members with role, PostgreSQL state, etcd health, lag and timeline, all
-conditions, every Droplet, and recent reconciles. It never shows passwords or keys.
+above it is at http://localhost:8082; otherwise use
+`kubectl -n operator-system port-forward svc/operator-controller-manager-ui-service 8082`.
+It shows every cluster's phase, primary and members (role, PostgreSQL state, readiness, lag, timeline),
+all conditions, and recent reconciles. It never shows passwords.
 
 ## Security
 
-- **SSH:** the controller generates its own ed25519 key per cluster and installs it through cloud-init.
-  On first connect it pins each server's host key fingerprint; a different key later is refused
-  (`HostKeyMismatch`). `make switchover` and the primary proxy check the same pin.
-- **Passwords** are generated once and never rotated by the operator.
-- **Network:** etcd (2379, 2380) and the Patroni API (8008) listen only on private IPs. PostgreSQL listens
-  on all interfaces, but `pg_hba` only accepts password logins from `allowedSourceRanges` and the members.
-  `make db-forward` goes through an SSH tunnel, so no public access is needed.
-- **Not encrypted yet:** etcd, Patroni and replication traffic inside the VPC, and PostgreSQL client
-  connections. A DigitalOcean cloud firewall for the cluster's tag is recommended.
+- **Passwords** are generated once per cluster and never rotated by the operator.
+- **Patroni's REST API** (port 8008) needs the `patroni-password` for anything that changes the cluster.
+- **Network:** PostgreSQL is only reachable inside the Kubernetes cluster unless you expose it.
+  `pg_hba` accepts password logins (`scram-sha-256`) from `allowedSourceRanges`.
+- **Pods** run as the non-root `postgres` user (uid 999).
+- **Not encrypted yet:** replication traffic and client connections.
 
 ## Limitations
 
-- Ubuntu 24.04 Droplets only.
-- No TLS between components or for clients.
+- No TLS between members or for clients.
 - `postgresVersion` cannot be upgraded in place.
-- Losing a majority of members at once needs a manual etcd recovery (see above).
+- Asynchronous replication only.
 - No backups or point-in-time recovery yet.
-- The proxy pod installs the SSH client from Alpine's package mirror when it starts, so the Kubernetes
-  cluster needs internet access.
+- The operator calls Patroni's REST API on pod IPs to move the primary before a scale-down, so it must
+  run inside the cluster for that (`make run` on your laptop cannot reach pod IPs).
 
 ## Development
 
@@ -274,34 +245,31 @@ make generate      # regenerate DeepCopy code after changing types
 make run           # run the controller against your current kubeconfig (stop the in-cluster one first)
 ```
 
-Controller tests replace SSH with a fake executor, so they need neither DigitalOcean nor real servers.
+Controller tests run against a real API server (envtest) without a StatefulSet controller or kubelet, so
+they create the pods themselves and play Patroni's part: role label, status annotation, readiness.
 
 ```
-api/v1/                     PostgresCluster and Droplet types
+api/v1/                     PostgresCluster type
 cmd/main.go                 manager entry point
-internal/controller/        droplet and postgrescluster controllers, primary proxy
-internal/postgres/          install and config scripts, SSH runner, etcd and Patroni helpers
-internal/digitalocean/      DigitalOcean API calls
+internal/controller/        postgrescluster controller and the objects it builds
+internal/patroni/           Patroni config, pod status parsing, REST client
 internal/ui/                dashboard
+images/postgres/            PostgreSQL + Patroni image
 hack/switchover.sh          make switchover
 cluster/cluster.yml         k3d cluster with the dashboard port
 config/                     Kustomize manifests (CRDs and RBAC are generated)
 ```
 
-This is a [Kubebuilder](https://book.kubebuilder.io) project; see `AGENTS.md` for the conventions.
-
 ## Troubleshooting
 
 | Symptom | Cause and fix |
 |---|---|
+| Pods in `ErrImageNeverPull` or `ImagePullBackOff` | The PostgreSQL image is not in the cluster. Run `make db-image PG_VERSION=<version>`. |
 | `kubectl`: connection refused to `0.0.0.0:<port>` | The k3d load balancer stopped. `docker start k3d-operator-serverlb`. |
-| `k3d cluster edit --port-add 8082…`: address already in use | The port is already mapped. Run it only once per cluster. |
+| Dashboard not on `localhost:8082` | The k3d cluster was created without the port mapping. Use the port-forward in [Dashboard](#dashboard). |
 | `k3d image import`: image is not a file | The image was never built. Run `make docker-build IMG=$IMG` first. |
-| Cluster has no phase; controller logs `no matches for kind` | An old controller image is deployed. Deploy the current one with a new tag. |
-| DigitalOcean 422 `Size is not available in this region` | Pick a size the region offers, e.g. `s-1vcpu-2gb-intel` in `fra1`. |
-| pgAdmin: connection refused on `localhost:15432` | `make db-forward` is not running, or an old one listens on IPv4 only; restart it or use `127.0.0.1`. |
-| pgAdmin: password authentication failed on port 5432 | Port 5432 on your Mac may be another PostgreSQL. Use port `15432`. |
-| Phase `Degraded` with `EtcdQuorumLost` | More than half of the etcd members are gone; see [Failover and replaced members](#failover-and-replaced-members). |
+| Cluster stays `Scaling` after a scale-down | No streaming replica below the new size can take over the primary; the `Progressing` condition says why. |
+| pgAdmin: password authentication failed on port 5432 | Port 5432 on your Mac may be another PostgreSQL. Use `make db-forward` and port `15432`. |
 
 ## License
 

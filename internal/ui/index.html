@@ -41,9 +41,6 @@
   th, td { text-align: left; padding: 10px 16px; border-bottom: 1px solid var(--line); white-space: nowrap; }
   th { color: var(--muted); font-weight: 500; font-size: 12px; }
   tbody tr:last-child td { border-bottom: 0; }
-  tbody tr.row { cursor: pointer; }
-  tbody tr.row:hover td { background: color-mix(in srgb, var(--accent) 6%, transparent); }
-  tbody tr.row.sel td { background: color-mix(in srgb, var(--accent) 11%, transparent); }
   .mono { font-family: var(--mono); font-size: 12.5px; }
   .muted { color: var(--muted); }
   .pill { display: inline-block; padding: 2px 8px; border-radius: 999px; font-size: 12px; font-weight: 500; }
@@ -61,15 +58,8 @@
   .pg table th:first-child, .pg table td:first-child { padding-left: 16px; }
   .pg-conds { padding: 10px 16px 14px; display: grid; gap: 8px; grid-template-columns: repeat(auto-fill, minmax(320px, 1fr)); }
   .empty { padding: 28px 16px; color: var(--muted); text-align: center; }
-  .grid2 { display: grid; grid-template-columns: 1.3fr 1fr; gap: 20px; align-items: start; }
-  .detail { padding: 14px 16px; display: grid; gap: 14px; }
-  .kv { display: grid; grid-template-columns: 130px 1fr; gap: 6px 12px; }
-  .kv dt { color: var(--muted); }
-  .kv dd { margin: 0; overflow-wrap: anywhere; }
   .cond { border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; display: grid; gap: 4px; }
   .cond .top { display: flex; gap: 8px; align-items: center; }
-  pre { margin: 0; padding: 10px 12px; background: var(--bg); border-radius: 8px; overflow: auto;
-        font: 12px/1.5 var(--mono); max-height: 180px; }
   .events { max-height: 520px; overflow-y: auto; }
   .ev { padding: 9px 16px; border-bottom: 1px solid var(--line); display: grid; gap: 2px; }
   .ev:last-child { border-bottom: 0; }
@@ -77,7 +67,6 @@
   .ev .err { color: var(--bad); font-size: 12.5px; overflow-wrap: anywhere; }
   .banner { padding: 10px 14px; border-radius: 8px; background: var(--bad-bg); color: var(--bad); }
   @media (max-width: 900px) {
-    .grid2 { grid-template-columns: 1fr; }
     .tiles { grid-template-columns: repeat(2, 1fr); }
     .pg-conds { grid-template-columns: 1fr; }
     main, header { padding-left: 16px; padding-right: 16px; }
@@ -93,45 +82,25 @@
   <div id="banner"></div>
   <section class="tiles">
     <div class="tile"><div class="label">Postgres running</div><div class="value" id="tPostgres">–</div></div>
-    <div class="tile"><div class="label">Droplets</div><div class="value" id="tDroplets">–</div></div>
-    <div class="tile"><div class="label">Available</div><div class="value" id="tAvailable">–</div></div>
+    <div class="tile"><div class="label">Members</div><div class="value" id="tMembers">–</div></div>
+    <div class="tile"><div class="label">Ready members</div><div class="value" id="tReady">–</div></div>
     <div class="tile"><div class="label">Reconciles</div><div class="value" id="tTotal">–</div></div>
     <div class="tile"><div class="label">Failed reconciles</div><div class="value" id="tFailed">–</div></div>
   </section>
 
   <section class="panel">
-    <h2>Postgres clusters <span>etcd + Patroni health, checked every 30s</span></h2>
+    <h2>Postgres clusters <span>as Patroni reports each pod</span></h2>
     <div id="pgs"><div class="empty">Loading…</div></div>
   </section>
 
   <section class="panel">
-    <h2>Droplets <span>click a row for details</span></h2>
-    <div class="scroll">
-      <table>
-        <thead><tr>
-          <th>Name</th><th>Namespace</th><th>Region</th><th>Size</th><th>State</th>
-          <th>Public IP</th><th>Ready</th><th>Last reconcile</th><th>Result</th>
-        </tr></thead>
-        <tbody id="rows"><tr><td colspan="9" class="empty">Loading…</td></tr></tbody>
-      </table>
-    </div>
-  </section>
-
-  <section class="grid2">
-    <div class="panel">
-      <h2>Details <span id="detailName"></span></h2>
-      <div id="detail" class="detail"><div class="empty">Select a Droplet</div></div>
-    </div>
-    <div class="panel">
-      <h2>Reconcile activity <span>newest first</span></h2>
-      <div id="events" class="events"><div class="empty">No reconciles yet</div></div>
-    </div>
+    <h2>Reconcile activity <span>newest first</span></h2>
+    <div id="events" class="events"><div class="empty">No reconciles yet</div></div>
   </section>
 </main>
 
 <script>
 const $ = id => document.getElementById(id);
-let selected = null;
 let skew = 0; // server clock minus browser clock, in ms
 
 const esc = s => String(s ?? "").replace(/[&<>"']/g, c =>
@@ -147,79 +116,12 @@ function ago(t) {
 }
 const ms = ns => ns >= 1e9 ? (ns / 1e9).toFixed(1) + "s" : Math.round(ns / 1e6) + "ms";
 
-function cond(d, type) {
-  return (d.status.conditions || []).find(c => c.type === type);
-}
-
-function statePill(d) {
-  if (d.deleting) return '<span class="pill warn">deleting</span>';
-  const s = d.status.state;
-  if (!s) return cond(d, "Degraded")?.status === "True"
-    ? '<span class="pill bad">error</span>' : '<span class="pill idle">pending</span>';
-  const cls = s === "active" ? "ok" : s === "new" ? "warn" : s === "off" ? "bad" : "idle";
-  return `<span class="pill ${cls}">${esc(s)}</span>`;
-}
-
-function readyPill(d) {
-  const a = cond(d, "Available");
-  if (!a) return '<span class="muted">–</span>';
-  return a.status === "True" ? '<span class="pill ok">True</span>'
-    : `<span class="pill ${a.status === "False" ? "warn" : "idle"}">${esc(a.status)}</span>`;
-}
-
 function resultPill(e) {
   if (!e) return '<span class="muted">–</span>';
   return e.error ? '<span class="pill bad">error</span>' : '<span class="pill ok">ok</span>';
 }
 
-function renderRows(list) {
-  const key = d => d.namespace + "/" + d.name;
-  if (!list.length) {
-    $("rows").innerHTML = '<tr><td colspan="9" class="empty">No Droplets. Try <span class="mono">make apply-postgrescluster-sample</span></td></tr>';
-    return;
-  }
-  if (!selected || !list.some(d => key(d) === selected)) selected = key(list[0]);
-  $("rows").innerHTML = list.map(d => `
-    <tr class="row ${key(d) === selected ? "sel" : ""}" data-key="${esc(key(d))}">
-      <td><strong>${esc(d.name)}</strong></td>
-      <td class="muted">${esc(d.namespace)}</td>
-      <td>${esc(d.spec.region)}</td>
-      <td class="mono">${esc(d.spec.size)}</td>
-      <td>${statePill(d)}</td>
-      <td class="mono">${esc(d.status.publicIPv4) || '<span class="muted">–</span>'}</td>
-      <td>${readyPill(d)}</td>
-      <td class="muted">${ago(d.lastReconcile?.time)}</td>
-      <td>${resultPill(d.lastReconcile)}</td>
-    </tr>`).join("");
-}
-
-function renderDetail(list) {
-  const d = list.find(x => x.namespace + "/" + x.name === selected);
-  if (!d) { $("detail").innerHTML = '<div class="empty">Select a Droplet</div>'; $("detailName").textContent = ""; return; }
-  $("detailName").textContent = d.namespace + "/" + d.name;
-  const s = d.spec, st = d.status;
-  const row = (k, v) => `<dt>${k}</dt><dd>${v || '<span class="muted">–</span>'}</dd>`;
-  const conds = condsHTML(st.conditions) || '<div class="muted">No conditions yet</div>';
-  const lr = d.lastReconcile;
-  $("detail").innerHTML = `
-    <dl class="kv">
-      ${row("DigitalOcean ID", st.id ? `<span class="mono">${st.id}</span>` : "")}
-      ${row("Image", `<span class="mono">${esc(s.image)}</span>`)}
-      ${row("Private IP", `<span class="mono">${esc(st.privateIPv4)}</span>`)}
-      ${row("IPv6", `<span class="mono">${esc(st.publicIPv6)}</span>`)}
-      ${row("Generation", `${d.generation} <span class="muted">(observed ${st.observedGeneration ?? 0})</span>`)}
-      ${row("Created in DO", st.createdAt ? ago(st.createdAt) : "")}
-      ${row("Tags", esc((s.tags || []).join(", ")))}
-      ${row("SSH keys", esc((s.sshKeys || []).length + " key(s)"))}
-      ${row("Token Secret", `<span class="mono">${esc(s.tokenSecretRef?.name)}</span>`)}
-      ${row("Last reconcile", lr ? `${ago(lr.time)} · took ${ms(lr.durationNs)}${lr.requeueInNs ? " · next in " + ms(lr.requeueInNs) : ""}` : "")}
-    </dl>
-    ${lr?.error ? `<div class="banner">${esc(lr.error)}</div>` : ""}
-    <div style="display:grid;gap:8px">${conds}</div>
-    ${s.userData ? `<div><div class="muted" style="margin-bottom:6px">userData</div><pre>${esc(s.userData)}</pre></div>` : ""}`;
-}
-
-const PHASE_CLS = { Running: "ok", Degraded: "bad", Provisioning: "warn", Installing: "warn", Bootstrapping: "warn", Scaling: "warn" };
+const PHASE_CLS = { Running: "ok", Degraded: "bad", Creating: "warn", Scaling: "warn" };
 
 function bytes(n) {
   if (n == null) return '<span class="muted">–</span>';
@@ -241,9 +143,8 @@ function pgStatePill(state) {
   return `<span class="pill ${cls}">${esc(state)}</span>`;
 }
 
-function etcdPill(h) {
-  if (h == null) return '<span class="muted">–</span>';
-  return h ? '<span class="pill ok">healthy</span>' : '<span class="pill bad">down</span>';
+function readyPill(r) {
+  return r ? '<span class="pill ok">ready</span>' : '<span class="pill warn">not ready</span>';
 }
 
 function condsHTML(conditions) {
@@ -263,8 +164,6 @@ function renderPostgres(list) {
   }
   $("pgs").innerHTML = list.map(pg => {
     const st = pg.status, members = st.members || [];
-    const etcdUp = members.filter(m => m.etcdHealthy === true).length;
-    const etcdKnown = members.some(m => m.etcdHealthy != null);
     const phase = pg.deleting ? "Deleting" : (st.phase || "Pending");
     const lr = pg.lastReconcile;
     const rows = members.map(m => `
@@ -272,12 +171,12 @@ function renderPostgres(list) {
         <td><strong>${esc(m.name)}</strong></td>
         <td>${rolePill(m.role)}</td>
         <td>${pgStatePill(m.state)}</td>
-        <td>${etcdPill(m.etcdHealthy)}</td>
+        <td>${readyPill(m.ready)}</td>
         <td class="mono">${["leader", "master", "primary"].includes(m.role) ? '<span class="muted">–</span>' : bytes(m.lagBytes)}</td>
         <td class="mono">${m.timeline || '<span class="muted">–</span>'}</td>
-        <td class="mono">${esc(m.privateIPv4) || '<span class="muted">–</span>'}</td>
-        <td class="mono">${esc(m.publicIPv4) || '<span class="muted">–</span>'}</td>
-      </tr>`).join("") || '<tr><td colspan="8" class="empty">No members yet: waiting for Droplets</td></tr>';
+        <td class="mono">${esc(m.podIP) || '<span class="muted">–</span>'}</td>
+        <td class="mono">${esc(m.node) || '<span class="muted">–</span>'}</td>
+      </tr>`).join("") || '<tr><td colspan="8" class="empty">No pods yet</td></tr>';
     return `
     <div class="pg">
       <div class="pg-head">
@@ -285,13 +184,12 @@ function renderPostgres(list) {
         <span class="pill ${pg.deleting ? "warn" : (PHASE_CLS[phase] || "idle")}">${esc(phase)}</span>
         <span class="fact">Primary <strong>${esc(st.primary) || "–"}</strong></span>
         <span class="fact">Ready <strong>${st.readyMembers ?? 0} / ${pg.replicas}</strong></span>
-        <span class="fact">etcd <strong>${etcdKnown ? etcdUp + " / " + pg.replicas : "–"}</strong></span>
-        <span class="fact">Health check <strong>${st.lastHealthCheck ? ago(st.lastHealthCheck) : "–"}</strong></span>
-        <span class="fact">PostgreSQL ${esc(pg.postgresVersion)} · ${esc(pg.region)} · <span class="mono">${esc(pg.size)}</span></span>
+        <span class="fact">PostgreSQL ${esc(pg.postgresVersion)} · ${esc(pg.storage)} per member${pg.image ? ` · <span class="mono">${esc(pg.image)}</span>` : ""}</span>
+        <span class="fact">Connect <span class="mono">${esc(st.primaryService) || "–"}:5432</span></span>
         <span class="fact">Last reconcile ${lr ? ago(lr.time) + " · " + ms(lr.durationNs) : "–"} ${resultPill(lr)}</span>
       </div>
       <div class="scroll"><table>
-        <thead><tr><th>Member</th><th>Role</th><th>PostgreSQL</th><th>etcd</th><th>Lag</th><th>Timeline</th><th>Private IP</th><th>Public IP</th></tr></thead>
+        <thead><tr><th>Pod</th><th>Role</th><th>PostgreSQL</th><th>Ready</th><th>Lag</th><th>Timeline</th><th>Pod IP</th><th>Node</th></tr></thead>
         <tbody>${rows}</tbody>
       </table></div>
       <div class="pg-conds">${condsHTML(st.conditions)}</div>
@@ -303,7 +201,7 @@ function renderEvents(events) {
   if (!events.length) { $("events").innerHTML = '<div class="empty">No reconciles yet</div>'; return; }
   $("events").innerHTML = events.slice(0, 100).map(e => `
     <div class="ev">
-      <div class="line">${resultPill(e)}<span class="muted">${esc(e.kind || "Droplet")}</span><strong>${esc(e.namespace)}/${esc(e.name)}</strong>
+      <div class="line">${resultPill(e)}<span class="muted">${esc(e.kind)}</span><strong>${esc(e.namespace)}/${esc(e.name)}</strong>
         <span class="muted">gen ${e.generation} · ${ms(e.durationNs)} · ${ago(e.time)}</span></div>
       ${e.error ? `<div class="err">${esc(e.error)}</div>` : ""}
     </div>`).join("");
@@ -321,26 +219,17 @@ async function tick() {
       ? `<div class="banner">Could not list resources: ${esc(data.listError)}</div>` : "";
     const pgs = data.postgresClusters || [];
     $("tPostgres").textContent = pgs.filter(p => p.status.phase === "Running").length + " / " + pgs.length;
-    $("tDroplets").textContent = data.droplets.length;
-    $("tAvailable").textContent = data.droplets.filter(d => cond(d, "Available")?.status === "True").length;
+    $("tMembers").textContent = pgs.reduce((n, p) => n + (p.status.members || []).length, 0);
+    $("tReady").textContent = pgs.reduce((n, p) => n + (p.status.readyMembers || 0), 0);
     $("tTotal").textContent = data.totalReconciles;
     $("tFailed").textContent = data.failedReconciles;
     renderPostgres(pgs);
-    renderRows(data.droplets);
-    renderDetail(data.droplets);
     renderEvents(data.events);
   } catch (err) {
     $("dot").classList.add("off");
     $("liveText").textContent = "Disconnected: is the controller running?";
   }
 }
-
-$("rows").addEventListener("click", e => {
-  const tr = e.target.closest("tr.row");
-  if (!tr) return;
-  selected = tr.dataset.key;
-  tick();
-});
 
 tick();
 setInterval(tick, 2000);

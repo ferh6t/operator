@@ -25,7 +25,4 @@ resources:
 - postgrescluster_admin_role.yaml
 - postgrescluster_editor_role.yaml
 - postgrescluster_viewer_role.yaml
-- droplet_admin_role.yaml
-- droplet_editor_role.yaml
-- droplet_viewer_role.yaml
 

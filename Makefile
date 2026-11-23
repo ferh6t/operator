@@ -177,50 +177,46 @@ deploy: manifests kustomize ## Deploy controller to the K8s cluster specified in
 undeploy: kustomize ## Undeploy controller from the K8s cluster specified in ~/.kube/config. Call with ignore-not-found=true to ignore resource not found errors during deletion.
 	"$(KUSTOMIZE)" build config/default | "$(KUBECTL)" delete --ignore-not-found=$(ignore-not-found) -f -
 
-# The controller must still run while Droplets are deleted: their finalizers
-# delete the real servers on DigitalOcean. So the servers go first, then the
-# controller. PostgresClusters go before Droplets, or a cluster would create
-# its Droplets again.
+# The controller must still run while PostgresClusters are deleted: its
+# finalizer stops the pods and removes the ConfigMaps Patroni created. So the
+# clusters go first, then the controller.
 .PHONY: undeploypg
-undeploypg: kustomize ## Delete every PostgresCluster and Droplet with their DigitalOcean servers, then undeploy the controller. Start again from scratch.
-	@if ! "$(KUBECTL)" get crd droplets.webapp.ferh6t.github.io >/dev/null 2>&1; then \
-		echo "CRDs are not installed: no Droplets to delete"; \
+undeploypg: kustomize ## Delete every PostgresCluster (and its data), then undeploy the controller. Start again from scratch.
+	@if ! "$(KUBECTL)" get crd postgresclusters.webapp.ferh6t.github.io >/dev/null 2>&1; then \
+		echo "CRDs are not installed: no PostgresClusters to delete"; \
 	else \
 		"$(KUBECTL)" -n operator-system rollout status deploy/operator-controller-manager --timeout=60s >/dev/null 2>&1 || \
-			{ echo "The controller is not running, and it must run to delete the DigitalOcean servers."; \
+			{ echo "The controller is not running, and it must run to clean up PostgresClusters."; \
 			  echo "Run 'make deploy IMG=<image>' first, then 'make undeploypg' again."; exit 1; }; \
-		echo "Deleting PostgresClusters and Droplets"; \
-		"$(KUBECTL)" delete postgresclusters --all -A --ignore-not-found; \
-		"$(KUBECTL)" get crd dropletsets.webapp.ferh6t.github.io >/dev/null 2>&1 && \
-			"$(KUBECTL)" delete dropletsets --all -A --ignore-not-found; \
-		"$(KUBECTL)" delete droplets --all -A --ignore-not-found --wait=false; \
-		echo "Waiting for the DigitalOcean servers to be deleted"; \
-		left=1; \
-		for i in $$(seq 1 60); do \
-			left=$$("$(KUBECTL)" get droplets -A -o name 2>/dev/null | wc -l | tr -d ' '); \
-			[ "$$left" = 0 ] && break; \
-			echo "  $$left Droplet(s) left"; sleep 5; \
-		done; \
-		[ "$$left" = 0 ] || { echo "Droplets are still being deleted after 5 minutes: check 'kubectl get droplets -A' and the controller logs"; exit 1; }; \
-		echo "All Droplets and their servers are deleted"; \
-		"$(KUBECTL)" delete crd dropletsets.webapp.ferh6t.github.io --ignore-not-found; \
+		echo "Deleting PostgresClusters"; \
+		"$(KUBECTL)" delete postgresclusters --all -A --ignore-not-found --timeout=5m; \
 	fi
 	$(MAKE) undeploy ignore-not-found=true
 
+## PostgreSQL image
+PG_VERSION ?= 16
+DB_IMG ?= operator-postgres
+K3D_CLUSTER ?= operator
+
+.PHONY: db-image
+db-image: ## Build the PostgreSQL + Patroni image ($(DB_IMG):$(PG_VERSION)) and load it into the k3d cluster. PG_VERSION=14..17.
+	$(CONTAINER_TOOL) build -t $(DB_IMG):$(PG_VERSION) --build-arg PG_VERSION=$(PG_VERSION) images/postgres
+	@if command -v k3d >/dev/null && k3d cluster get $(K3D_CLUSTER) >/dev/null 2>&1; then \
+		k3d image import $(DB_IMG):$(PG_VERSION) -c $(K3D_CLUSTER); \
+	else \
+		echo "No k3d cluster $(K3D_CLUSTER): push $(DB_IMG):$(PG_VERSION) to a registry your cluster can pull from"; \
+	fi
+
 .PHONY: scale
-scale: ## Change the number of members of a Running PostgresCluster. REPLICAS=5 (odd, 1-7), CLUSTER=pg, NAMESPACE=default.
+scale: ## Change the number of members of a PostgresCluster. REPLICAS=5, CLUSTER=pg, NAMESPACE=default.
 	@test -n "$(REPLICAS)" || { echo "Set REPLICAS, e.g. make scale REPLICAS=5"; exit 1; }
 	@ns="$(or $(NAMESPACE),default)"; name="$(or $(CLUSTER),pg)"; \
-	phase=$$("$(KUBECTL)" -n "$$ns" get postgrescluster "$$name" -o jsonpath='{.status.phase}') || exit 1; \
-	[ "$$phase" = Running ] || { echo "$$ns/$$name is $$phase: scale it only while it is Running"; exit 1; }; \
-	"$(KUBECTL)" -n "$$ns" patch postgrescluster "$$name" --type=merge -p '{"spec":{"replicas":$(REPLICAS)}}' && \
+	"$(KUBECTL)" -n "$$ns" scale postgrescluster "$$name" --replicas=$(REPLICAS) && \
 	echo "Scaling $$ns/$$name to $(REPLICAS) members. Watch it with: kubectl -n $$ns get pgc $$name -w"
 
 .PHONY: db-forward
 db-forward: ## Make the primary of a PostgresCluster reachable on localhost (pgAdmin, psql). CLUSTER=pg, NAMESPACE=default, PORT=15432.
 	@ns="$(or $(NAMESPACE),default)"; name="$(or $(CLUSTER),pg)"; port="$(or $(PORT),15432)"; \
-	"$(KUBECTL)" -n "$$ns" rollout status deploy/"$$name"-primary-proxy --timeout=120s >/dev/null || \
-		{ echo "The primary proxy of $$ns/$$name is not ready: is the cluster Running?"; exit 1; }; \
 	echo "PostgreSQL primary of $$ns/$$name on localhost:$$port (user postgres). Password:"; \
 	echo "  kubectl -n $$ns get secret $$name-credentials -o jsonpath='{.data.password}' | base64 -d"; \
 	echo "Press Ctrl+C to stop. After a failover, run this again."; \
@@ -231,12 +227,8 @@ switchover: ## Move the primary of a PostgresCluster to another member. CLUSTER=
 	@CHECK_ONLY="$(CHECK_ONLY)" KUBECTL="$(KUBECTL)" hack/switchover.sh "$(or $(CLUSTER),pg)" "$(CANDIDATE)"
 
 .PHONY: apply-postgrescluster-sample
-apply-postgrescluster-sample: ## Create the DigitalOcean token Secret and apply the PostgresCluster sample using values from .env.
-	@test -f .env || { echo ".env not found; run: cp .env.example .env"; exit 1; }
-	@set -a; . ./.env; set +a; \
-	"$(KUBECTL)" create secret generic digitalocean-token --from-literal=token="$$DO_TOKEN" \
-		--dry-run=client -o yaml | "$(KUBECTL)" apply -f -; \
-	envsubst '$$DO_SSH_KEYS' < config/samples/webapp_v1_postgrescluster.yaml | "$(KUBECTL)" apply -f -
+apply-postgrescluster-sample: ## Apply the PostgresCluster sample. Build its image first with make db-image.
+	"$(KUBECTL)" apply -f config/samples/webapp_v1_postgrescluster.yaml
 
 ##@ Dependencies
 

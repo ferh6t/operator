@@ -23,8 +23,10 @@ import (
 	"testing"
 	"time"
 
+	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/runtime"
+	"k8s.io/utils/ptr"
 	"sigs.k8s.io/controller-runtime/pkg/client/fake"
 
 	webappv1 "github.com/ferh6t/operator/api/v1"
@@ -36,24 +38,19 @@ func TestHandleState(t *testing.T) {
 		t.Fatal(err)
 	}
 	c := fake.NewClientBuilder().WithScheme(scheme).WithObjects(
-		&webappv1.Droplet{
-			ObjectMeta: metav1.ObjectMeta{Name: "b", Namespace: "default"},
-			Spec:       webappv1.DropletSpec{Region: "fra1"},
-			Status:     webappv1.DropletStatus{ID: 42, State: "active", PublicIPv4: "203.0.113.7"},
-		},
-		&webappv1.Droplet{ObjectMeta: metav1.ObjectMeta{Name: "a", Namespace: "default"}},
 		&webappv1.PostgresCluster{
 			ObjectMeta: metav1.ObjectMeta{Name: "pg", Namespace: "default"},
-			Spec:       webappv1.PostgresClusterSpec{Replicas: 3, PostgresVersion: "16", Droplet: webappv1.DropletSpec{Region: "fra1"}},
+			Spec:       webappv1.PostgresClusterSpec{Replicas: 3, PostgresVersion: "16", Storage: webappv1.PostgresStorage{Size: ptr.To(resource.MustParse("2Gi"))}},
 			Status: webappv1.PostgresClusterStatus{Phase: "Running", Primary: "pg-0", ReadyMembers: 3,
-				Members: []webappv1.PostgresMember{{Name: "pg-0", Role: "leader", State: "running"}}},
+				Members: []webappv1.PostgresMember{{Name: "pg-0", PodIP: "10.42.0.7", Role: "primary", State: "running", Ready: true}}},
 		},
+		&webappv1.PostgresCluster{ObjectMeta: metav1.ObjectMeta{Name: "a", Namespace: "default"}},
 	).Build()
 
 	tr := NewTracker()
-	tr.Record(Event{Time: time.Now(), Namespace: "default", Name: "b", Duration: time.Millisecond})
-	tr.Record(Event{Time: time.Now(), Namespace: "default", Name: "b", Error: "boom"})
-	tr.Record(Event{Time: time.Now(), Kind: KindPostgresCluster, Namespace: "default", Name: "pg"})
+	tr.Record(Event{Time: time.Now(), Kind: KindPostgresCluster, Namespace: "default", Name: "pg", Duration: time.Millisecond})
+	tr.Record(Event{Time: time.Now(), Kind: KindPostgresCluster, Namespace: "default", Name: "pg", Error: "boom"})
+	tr.Record(Event{Time: time.Now(), Kind: KindPostgresCluster, Namespace: "default", Name: "a"})
 
 	s := &Server{Reader: c, Tracker: tr}
 	rec := httptest.NewRecorder()
@@ -63,15 +60,13 @@ func TestHandleState(t *testing.T) {
 	if err := json.Unmarshal(rec.Body.Bytes(), &got); err != nil {
 		t.Fatal(err)
 	}
-	if len(got.Droplets) != 2 || got.Droplets[0].Name != "a" || got.Droplets[1].Name != "b" {
-		t.Fatalf("droplets not listed in order: %+v", got.Droplets)
+	if len(got.Postgres) != 2 || got.Postgres[0].Name != "a" || got.Postgres[1].Name != "pg" {
+		t.Fatalf("postgres clusters not listed in order: %+v", got.Postgres)
 	}
-	b := got.Droplets[1]
-	if b.Status.PublicIPv4 != "203.0.113.7" || b.LastReconcile == nil || b.LastReconcile.Error != "boom" {
-		t.Fatalf("droplet b missing status or last reconcile: %+v", b)
-	}
-	if len(got.Postgres) != 1 || got.Postgres[0].Status.Primary != "pg-0" || got.Postgres[0].Region != "fra1" || got.Postgres[0].LastReconcile == nil {
-		t.Fatalf("postgres cluster missing or incomplete: %+v", got.Postgres)
+	pg := got.Postgres[1]
+	if pg.Status.Primary != "pg-0" || pg.Status.Members[0].PodIP != "10.42.0.7" || pg.Storage != "2Gi" ||
+		pg.LastReconcile == nil || pg.LastReconcile.Error != "boom" {
+		t.Fatalf("postgres cluster missing status or last reconcile: %+v", pg)
 	}
 	if got.Total != 3 || got.Errors != 1 || len(got.Events) != 3 || got.Events[1].Error != "boom" {
 		t.Fatalf("wrong totals or event order: total=%d errors=%d events=%+v", got.Total, got.Errors, got.Events)

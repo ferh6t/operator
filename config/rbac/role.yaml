@@ -8,6 +8,40 @@ rules:
   - ""
   resources:
   - configmaps
+  verbs:
+  - create
+  - delete
+  - deletecollection
+  - get
+  - list
+  - patch
+  - update
+  - watch
+- apiGroups:
+  - ""
+  resources:
+  - pods
+  verbs:
+  - get
+  - list
+  - patch
+  - update
+  - watch
+- apiGroups:
+  - ""
+  resources:
+  - secrets
+  - serviceaccounts
+  verbs:
+  - create
+  - get
+  - list
+  - patch
+  - update
+  - watch
+- apiGroups:
+  - ""
+  resources:
   - services
   verbs:
   - create
@@ -18,20 +52,9 @@ rules:
   - update
   - watch
 - apiGroups:
-  - ""
-  resources:
-  - secrets
-  verbs:
-  - create
-  - get
-  - list
-  - patch
-  - update
-  - watch
-- apiGroups:
   - apps
   resources:
-  - deployments
+  - statefulsets
   verbs:
   - create
   - delete
@@ -41,9 +64,20 @@ rules:
   - update
   - watch
 - apiGroups:
+  - rbac.authorization.k8s.io
+  resources:
+  - rolebindings
+  - roles
+  verbs:
+  - create
+  - get
+  - list
+  - patch
+  - update
+  - watch
+- apiGroups:
   - webapp.ferh6t.github.io
   resources:
-  - droplets
   - postgresclusters
   verbs:
   - create
@@ -56,14 +90,12 @@ rules:
 - apiGroups:
   - webapp.ferh6t.github.io
   resources:
-  - droplets/finalizers
   - postgresclusters/finalizers
   verbs:
   - update
 - apiGroups:
   - webapp.ferh6t.github.io
   resources:
-  - droplets/status
   - postgresclusters/status
   verbs:
   - get

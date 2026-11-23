@@ -6,26 +6,16 @@ metadata:
     app.kubernetes.io/managed-by: kustomize
   name: pg
 spec:
-  # Odd, so etcd keeps a quorum when one member is down. Cannot be changed later.
+  # Number of pods. Change it with: kubectl scale pgc pg --replicas=5
   replicas: 3
+  # Cannot be changed later. The image operator-postgres:<version> is built
+  # with: make db-image PG_VERSION=16
   postgresVersion: "16"
-  # Who may connect to PostgreSQL with a password. Defaults to the
-  # DigitalOcean private network. Add your own IP/32 to connect from outside.
-  allowedSourceRanges:
-    - 10.0.0.0/8
-  droplet:
-    region: fra1
-    # etcd + Patroni + PostgreSQL need at least 2 GB of memory.
-    size: s-1vcpu-2gb-intel
-    image: ubuntu-24-04-x64
-    # Optional: your own keys, for logging in yourself. The controller uses
-    # its own key from the <name>-ssh Secret.
-    # Filled from .env by `make apply-postgrescluster-sample`
-    sshKeys: ${DO_SSH_KEYS}
-    monitoring: true
-    tags:
-      - k8s-managed
-      - postgres
-    tokenSecretRef:
-      name: digitalocean-token
-      key: token
+  storage:
+    size: 1Gi
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      memory: 512Mi

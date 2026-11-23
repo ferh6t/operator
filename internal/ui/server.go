@@ -24,9 +24,9 @@ import (
 	"errors"
 	"net/http"
 	"slices"
-	"sort"
 	"time"
 
+	"k8s.io/apimachinery/pkg/api/resource"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 	logf "sigs.k8s.io/controller-runtime/pkg/log"
 
@@ -44,19 +44,6 @@ type Server struct {
 	Tracker *Tracker
 }
 
-// dropletView is one row in the dashboard.
-type dropletView struct {
-	Namespace     string                 `json:"namespace"`
-	Name          string                 `json:"name"`
-	Generation    int64                  `json:"generation"`
-	CreatedAt     time.Time              `json:"createdAt"`
-	Deleting      bool                   `json:"deleting"`
-	Labels        map[string]string      `json:"labels,omitempty"`
-	Spec          webappv1.DropletSpec   `json:"spec"`
-	Status        webappv1.DropletStatus `json:"status"`
-	LastReconcile *Event                 `json:"lastReconcile,omitempty"`
-}
-
 // postgresView is one PostgresCluster in the dashboard. It carries no
 // secrets: only the names of the Secrets that hold them.
 type postgresView struct {
@@ -67,8 +54,8 @@ type postgresView struct {
 	Deleting            bool                           `json:"deleting"`
 	Replicas            int32                          `json:"replicas"`
 	PostgresVersion     string                         `json:"postgresVersion"`
-	Region              string                         `json:"region"`
-	Size                string                         `json:"size"`
+	Image               string                         `json:"image"`
+	Storage             string                         `json:"storage"`
 	AllowedSourceRanges []string                       `json:"allowedSourceRanges,omitempty"`
 	Status              webappv1.PostgresClusterStatus `json:"status"`
 	LastReconcile       *Event                         `json:"lastReconcile,omitempty"`
@@ -77,7 +64,6 @@ type postgresView struct {
 type stateResponse struct {
 	Now      time.Time      `json:"now"`
 	Postgres []postgresView `json:"postgresClusters"`
-	Droplets []dropletView  `json:"droplets"`
 	Events   []Event        `json:"events"`
 	Total    int64          `json:"totalReconciles"`
 	Errors   int64          `json:"failedReconciles"`
@@ -116,37 +102,7 @@ func (s *Server) Start(ctx context.Context) error {
 
 func (s *Server) handleState(w http.ResponseWriter, r *http.Request) {
 	events, last, total, failed := s.Tracker.snapshot()
-	resp := stateResponse{Now: time.Now(), Events: events, Total: total, Errors: failed, Droplets: []dropletView{}, Postgres: []postgresView{}}
-
-	list := &webappv1.DropletList{}
-	if err := s.Reader.List(r.Context(), list); err != nil {
-		resp.ListErr = err.Error()
-	}
-	for _, d := range list.Items {
-		v := dropletView{
-			Namespace:  d.Namespace,
-			Name:       d.Name,
-			Generation: d.Generation,
-			CreatedAt:  d.CreationTimestamp.Time,
-			Deleting:   d.DeletionTimestamp != nil,
-			Labels:     d.Labels,
-			Spec:       d.Spec,
-			Status:     d.Status,
-		}
-		// The API token is never sent: the spec only holds the Secret's name.
-		if e, ok := last[eventKey(KindDroplet, d.Namespace, d.Name)]; ok {
-			v.LastReconcile = &e
-		}
-		resp.Droplets = append(resp.Droplets, v)
-	}
-	sort.Slice(resp.Droplets, func(i, j int) bool {
-		a, b := resp.Droplets[i], resp.Droplets[j]
-		if a.Namespace != b.Namespace {
-			return a.Namespace < b.Namespace
-		}
-		return a.Name < b.Name
-	})
-
+	resp := stateResponse{Now: time.Now(), Events: events, Total: total, Errors: failed, Postgres: []postgresView{}}
 	resp.Postgres = s.listPostgres(r.Context(), last, &resp.ListErr)
 
 	w.Header().Set("Content-Type", "application/json")
@@ -155,14 +111,12 @@ func (s *Server) handleState(w http.ResponseWriter, r *http.Request) {
 }
 
 // listPostgres returns every PostgresCluster, sorted by namespace and name.
-// A list error is reported through listErr, unless one is already set.
+// A list error is reported through listErr.
 func (s *Server) listPostgres(ctx context.Context, last map[string]Event, listErr *string) []postgresView {
 	views := []postgresView{}
 	list := &webappv1.PostgresClusterList{}
 	if err := s.Reader.List(ctx, list); err != nil {
-		if *listErr == "" {
-			*listErr = err.Error()
-		}
+		*listErr = err.Error()
 		return views
 	}
 	for _, pg := range list.Items {
@@ -174,8 +128,8 @@ func (s *Server) listPostgres(ctx context.Context, last map[string]Event, listEr
 			Deleting:            pg.DeletionTimestamp != nil,
 			Replicas:            pg.Spec.Replicas,
 			PostgresVersion:     pg.Spec.PostgresVersion,
-			Region:              pg.Spec.Droplet.Region,
-			Size:                pg.Spec.Droplet.Size,
+			Image:               pg.Spec.Image,
+			Storage:             storage(pg.Spec.Storage.Size),
 			AllowedSourceRanges: pg.Spec.AllowedSourceRanges,
 			Status:              pg.Status,
 		}
@@ -188,4 +142,12 @@ func (s *Server) listPostgres(ctx context.Context, last map[string]Event, listEr
 		return cmp.Or(cmp.Compare(a.Namespace, b.Namespace), cmp.Compare(a.Name, b.Name))
 	})
 	return views
+}
+
+// storage formats a volume size, or "" when it is not set.
+func storage(q *resource.Quantity) string {
+	if q == nil {
+		return ""
+	}
+	return q.String()
 }

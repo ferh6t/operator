@@ -27,14 +27,13 @@ const maxEvents = 200
 
 // Kinds of objects the dashboard tracks.
 const (
-	KindDroplet         = "Droplet"
 	KindPostgresCluster = "PostgresCluster"
 )
 
 // Event is one finished Reconcile call.
 type Event struct {
 	Time time.Time `json:"time"`
-	// Kind of the reconciled object. Empty means Droplet.
+	// Kind of the reconciled object.
 	Kind       string        `json:"kind,omitempty"`
 	Namespace  string        `json:"namespace"`
 	Name       string        `json:"name"`
@@ -80,9 +79,6 @@ func (t *Tracker) Record(e Event) {
 
 // eventKey identifies one object across kinds.
 func eventKey(kind, namespace, name string) string {
-	if kind == "" {
-		kind = KindDroplet
-	}
 	return kind + "/" + namespace + "/" + name
 }
 
