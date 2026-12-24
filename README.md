@@ -95,7 +95,9 @@ The operator itself:
 k3d cluster create --config cluster/cluster.yml
 ```
 
-This maps the dashboard to `localhost:8082`.
+This maps the dashboard to `localhost:8082`. For an existing cluster, use
+`k3d cluster start operator` to resume it. If the dashboard port is missing,
+follow the [one-time setup](#dashboard).
 
 ### 2. Build the PostgreSQL image
 
@@ -212,9 +214,15 @@ Objects the operator creates for a cluster `pg`:
 
 ## Dashboard
 
-The controller serves a dashboard on port 8082 (`--ui-bind-address`, `0` to disable). With the k3d config
-above it is at http://localhost:8082; otherwise use
-`kubectl -n operator-system port-forward svc/operator-controller-manager-ui-service 8082`.
+The controller serves the dashboard at http://localhost:8082 with the k3d config
+above (`--ui-bind-address`, `0` to disable). Changes to the config only apply to new clusters.
+For an existing running cluster, check `docker port k3d-operator-serverlb`.
+If it has no mapping for `8082/tcp`, stop any manual port forward and run this once.
+It briefly restarts the load balancer and keeps the mapping across cluster restarts.
+
+```sh
+k3d cluster edit operator --port-add '127.0.0.1:8082:8082@loadbalancer'
+```
 It shows every cluster's phase, primary and members (role, PostgreSQL state, readiness, lag, timeline),
 all conditions, and recent reconciles. It never shows passwords.
 
@@ -266,7 +274,7 @@ config/                     Kustomize manifests (CRDs and RBAC are generated)
 |---|---|
 | Pods in `ErrImageNeverPull` or `ImagePullBackOff` | The PostgreSQL image is not in the cluster. Run `make db-image PG_VERSION=<version>`. |
 | `kubectl`: connection refused to `0.0.0.0:<port>` | The k3d load balancer stopped. `docker start k3d-operator-serverlb`. |
-| Dashboard not on `localhost:8082` | The k3d cluster was created without the port mapping. Use the port-forward in [Dashboard](#dashboard). |
+| Dashboard not on `localhost:8082` | Check the load balancer port mapping under [Dashboard](#dashboard). |
 | `k3d image import`: image is not a file | The image was never built. Run `make docker-build IMG=$IMG` first. |
 | Cluster stays `Scaling` after a scale-down | No streaming replica below the new size can take over the primary; the `Progressing` condition says why. |
 | pgAdmin: password authentication failed on port 5432 | Port 5432 on your Mac may be another PostgreSQL. Use `make db-forward` and port `15432`. |
