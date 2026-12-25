@@ -5,7 +5,7 @@
 #
 # Usage: hack/switchover.sh [cluster] [candidate]
 #   cluster    PostgresCluster name (default: pg)
-#   candidate  member to promote, e.g. pg-2 (default: Patroni picks the
+#   candidate  member to promote, e.g. pg-q3w8p (default: Patroni picks the
 #              healthiest replica)
 # Env: NAMESPACE (default: default), KUBECTL (default: kubectl),
 #      CHECK_ONLY=1 to only show the cluster.

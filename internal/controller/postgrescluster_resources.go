@@ -19,7 +19,6 @@ package controller
 import (
 	"fmt"
 
-	appsv1 "k8s.io/api/apps/v1"
 	corev1 "k8s.io/api/core/v1"
 	rbacv1 "k8s.io/api/rbac/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
@@ -131,33 +130,6 @@ func desiredServices(pg *webappv1.PostgresCluster) []corev1.Service {
 	}
 }
 
-// mutateStatefulSet sets the StatefulSet's spec. Fields Kubernetes does not
-// allow to change are only set when it is created.
-func mutateStatefulSet(sts *appsv1.StatefulSet, pg *webappv1.PostgresCluster, image string, replicas int32, configHash string) {
-	sts.Labels = ownedLabels(pg)
-	if sts.CreationTimestamp.IsZero() {
-		sts.Spec.Selector = &metav1.LabelSelector{MatchLabels: podLabels(pg)}
-		sts.Spec.ServiceName = headlessServiceName(pg)
-		// Patroni decides who initializes the cluster, so the pods can start
-		// together, and a stuck pod does not block scaling.
-		sts.Spec.PodManagementPolicy = appsv1.ParallelPodManagement
-		sts.Spec.VolumeClaimTemplates = []corev1.PersistentVolumeClaim{dataClaim(pg)}
-	}
-	sts.Spec.Replicas = ptr.To(replicas)
-	// A removed member's volume goes with it; a new member is cloned from the
-	// primary.
-	sts.Spec.PersistentVolumeClaimRetentionPolicy = &appsv1.StatefulSetPersistentVolumeClaimRetentionPolicy{
-		WhenDeleted: appsv1.DeletePersistentVolumeClaimRetentionPolicyType,
-		WhenScaled:  appsv1.DeletePersistentVolumeClaimRetentionPolicyType,
-	}
-	sts.Spec.Template.Labels = podLabels(pg)
-	if sts.Spec.Template.Annotations == nil {
-		sts.Spec.Template.Annotations = map[string]string{}
-	}
-	sts.Spec.Template.Annotations[configHashAnnotation] = configHash
-	sts.Spec.Template.Spec = podSpec(pg, image, sts.Spec.Template.Spec)
-}
-
 // dataClaim is the volume claim template of every member.
 func dataClaim(pg *webappv1.PostgresCluster) corev1.PersistentVolumeClaim {
 	return corev1.PersistentVolumeClaim{
@@ -181,12 +153,11 @@ func storageSize(pg *webappv1.PostgresCluster) resource.Quantity {
 	return resource.MustParse("1Gi")
 }
 
-// podSpec returns the pod spec, keeping fields Kubernetes defaulted on the
-// existing one so an unchanged spec does not cause an update.
-func podSpec(pg *webappv1.PostgresCluster, image string, existing corev1.PodSpec) corev1.PodSpec {
-	spec := existing
+// podSpec builds a fresh Pod for a PostgreSQL member.
+func podSpec(pg *webappv1.PostgresCluster, image string) corev1.PodSpec {
+	var spec corev1.PodSpec
 	spec.ServiceAccountName = pg.Name
-	spec.EnableServiceLinks = ptr.To(false)
+	spec.EnableServiceLinks = new(false)
 	spec.TerminationGracePeriodSeconds = ptr.To[int64](30)
 	// FSGroup makes a fresh volume writable for postgres. Changing it only
 	// when the volume root is wrong keeps Kubernetes from adding group
@@ -197,7 +168,7 @@ func podSpec(pg *webappv1.PostgresCluster, image string, existing corev1.PodSpec
 		RunAsGroup:          ptr.To[int64](postgresUID),
 		FSGroup:             ptr.To[int64](postgresUID),
 		FSGroupChangePolicy: ptr.To(corev1.FSGroupChangeOnRootMismatch),
-		RunAsNonRoot:        ptr.To(true),
+		RunAsNonRoot:        new(true),
 	}
 	// Spread the members over nodes when there are enough.
 	spec.Affinity = spreadOverNodes(podLabels(pg))
@@ -208,11 +179,7 @@ func podSpec(pg *webappv1.PostgresCluster, image string, existing corev1.PodSpec
 		}},
 	}}
 
-	var old *corev1.Container
-	if len(existing.Containers) > 0 {
-		old = &existing.Containers[0]
-	}
-	spec.Containers = []corev1.Container{postgresContainer(pg, image, old)}
+	spec.Containers = []corev1.Container{postgresContainer(pg, image)}
 	return spec
 }
 
@@ -230,11 +197,8 @@ func spreadOverNodes(podLabels map[string]string) *corev1.Affinity {
 }
 
 // postgresContainer runs Patroni, which runs PostgreSQL.
-func postgresContainer(pg *webappv1.PostgresCluster, image string, existing *corev1.Container) corev1.Container {
+func postgresContainer(pg *webappv1.PostgresCluster, image string) corev1.Container {
 	c := corev1.Container{}
-	if existing != nil {
-		c = *existing
-	}
 	c.Name = "postgres"
 	c.Image = image
 	// PostgreSQL only starts on a data directory no one else can write to,
@@ -267,7 +231,7 @@ func postgresContainer(pg *webappv1.PostgresCluster, image string, existing *cor
 		TimeoutSeconds:      5,
 		FailureThreshold:    6,
 	})
-	c.SecurityContext = &corev1.SecurityContext{AllowPrivilegeEscalation: ptr.To(false)}
+	c.SecurityContext = &corev1.SecurityContext{AllowPrivilegeEscalation: new(false)}
 	return c
 }
 

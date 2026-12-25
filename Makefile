@@ -262,7 +262,7 @@ db-forward: ## Make the primary of a PostgresCluster reachable on localhost (pgA
 	"$(KUBECTL)" -n "$$ns" port-forward --address 127.0.0.1,::1 svc/"$$name"-primary "$$port":5432
 
 .PHONY: switchover
-switchover: ## Move the primary of a PostgresCluster to another member. CLUSTER=pg (default), CANDIDATE=pg-2 (default: Patroni picks), CHECK_ONLY=1 to only show the cluster.
+switchover: ## Move the primary of a PostgresCluster to another member. CLUSTER=pg (default), CANDIDATE=pg-q3w8p (default: Patroni picks), CHECK_ONLY=1 to only show the cluster.
 	@CHECK_ONLY="$(CHECK_ONLY)" KUBECTL="$(KUBECTL)" hack/switchover.sh "$(or $(CLUSTER),pg)" "$(CANDIDATE)"
 
 .PHONY: apply-postgrescluster-sample

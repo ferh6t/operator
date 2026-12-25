@@ -1,8 +1,7 @@
 # operator
 
 A Kubernetes operator that runs **highly available PostgreSQL in pods**.
-Apply one `PostgresCluster` object and the operator runs a StatefulSet in which every
-pod runs **Patroni** and **PostgreSQL**. Patroni uses the Kubernetes API to elect the
+Apply one `PostgresCluster` object and the operator creates a `PostgresInstance` per member. Each instance owns a PVC and a Pod running **Patroni** and **PostgreSQL**. Patroni uses the Kubernetes API to elect the
 primary, so there is no etcd to run. Scale it like any other workload with `kubectl scale`.
 
 ```yaml
@@ -20,19 +19,19 @@ spec:
 ```console
 $ kubectl get pgc
 NAME   MEMBERS   READY   PRIMARY   VERSION   PHASE     AGE
-pg     3         3       pg-2      16        Running   28s
+pg     3         3       pg-q3w8p      16        Running   28s
 
 $ kubectl scale pgc pg --replicas=5
 ```
 
 ## Features
 
-- **One object, whole cluster.** StatefulSet, volumes, Services, passwords, Patroni config and RBAC are all created from a `PostgresCluster`.
+- **One object, whole cluster.** Instances, volumes, Services, passwords, Patroni config and RBAC are all created from a `PostgresCluster`.
 - **Automatic failover.** When the primary pod dies, Patroni promotes a replica in seconds and the `pg-primary` Service follows it.
-- **Scaling with `kubectl scale`.** The scale subresource is supported. Scaling down never removes the primary: it is moved to a remaining replica first.
+- **Scaling with `kubectl scale`.** The scale subresource is supported. Scale-down selects replicas and keeps the elected primary.
 - **Stable endpoints.** `pg-primary` for writes, `pg-replicas` for reads.
 - **Connection pooling.** Optional PgBouncer in front of the primary, at `pg-pooler:6432`.
-- **Planned switchover.** `make switchover CANDIDATE=pg-2` moves the primary safely.
+- **Planned switchover.** `make switchover CANDIDATE=pg-q3w8p` moves the primary safely.
 - **Truthful health.** Every pod's role, state, replication lag and timeline in `status`, updated as Patroni reports changes.
 - **Live dashboard** on port 8082.
 
@@ -42,20 +41,21 @@ $ kubectl scale pgc pg --replicas=5
 flowchart TB
   PGC["PostgresCluster pg<br/><i>postgrescluster controller</i>"]
   subgraph ns["Namespace"]
-    STS["StatefulSet pg<br/>pods pg-0 … pg-N, one PVC each"]
-    P0["pg-0<br/>Patroni · PostgreSQL"]
-    P1["pg-1<br/>Patroni · PostgreSQL"]
+    I0["PostgresInstance pg-x7k2m"]
+    I1["PostgresInstance pg-b9f4n"]
+    P0["pg-x7k2m<br/>Patroni · PostgreSQL"]
+    P1["pg-b9f4n<br/>Patroni · PostgreSQL"]
     SP["Service pg-primary :5432"]
     SR["Service pg-replicas :5432"]
     CM["ConfigMaps pg-leader, pg-config<br/><i>Patroni's leader lock</i>"]
     S["Secret pg-credentials<br/>ConfigMap pg-patroni<br/>ServiceAccount + Role pg"]
   end
-  PGC -- owns --> STS
+  PGC -- owns --> I0 & I1
   PGC -- owns --> S
   PGC -- owns --> SP
   PGC -- owns --> SR
-  STS --> P0
-  STS --> P1
+  I0 --> P0 & PVC0
+  I1 --> P1 & PVC1
   P0 -- "replication" --> P1
   P0 -. "leader lock, role label" .-> CM
   SP -- "role=primary" --> P0
@@ -71,8 +71,8 @@ writes each member's state into the pod's `status` annotation; the operator read
 The operator itself:
 
 - creates the `<name>-credentials` Secret (passwords generated once, never changed), Patroni's config
-  in `<name>-patroni`, a ServiceAccount, Role and RoleBinding for Patroni, the Services, and the StatefulSet;
-- moves the primary away before a scale-down would remove its pod;
+  in `<name>-patroni`, a ServiceAccount, Role and RoleBinding for Patroni, the Services, and the PostgresInstances;
+- selects a confirmed replica for scale-down;
 - restarts the pods (rolling) when the Patroni config changes, e.g. `allowedSourceRanges`;
 - on deletion, stops the pods and deletes the ConfigMaps Patroni created, so a new cluster with the
   same name starts clean. Everything else is owned by the cluster and deleted by Kubernetes.
@@ -152,10 +152,10 @@ psql "host=localhost port=15432 user=postgres dbname=postgres"
 |---|---|
 | Watch a cluster | `kubectl get pgc pg -w`, or the dashboard |
 | Scale to 5 members | `kubectl scale pgc pg --replicas=5` (or `make scale REPLICAS=5`) |
-| Move the primary | `make switchover CANDIDATE=pg-2` (omit `CANDIDATE` to let Patroni pick) |
-| Show members | `make switchover CHECK_ONLY=1`, or `kubectl exec pg-0 -- patronictl -c /etc/patroni/patroni.yml list` |
+| Move the primary | `make switchover CANDIDATE=pg-q3w8p` (omit `CANDIDATE` to let Patroni pick) |
+| Show members | `make switchover CHECK_ONLY=1`, or `kubectl exec pg-x7k2m -- patronictl -c /etc/patroni/patroni.yml list` |
 | Connect from your laptop | `make db-forward` (`PORT=` to change the local port) |
-| Open psql in a member | `kubectl exec -it pg-0 -- psql -U postgres` |
+| Open psql in a member | `kubectl exec -it pg-x7k2m -- psql -U postgres` |
 | Delete a cluster | `kubectl delete pgc pg` (**deletes its data**) |
 | Delete everything and start over | `make undeploypg` |
 
@@ -163,16 +163,31 @@ All `make` targets take `CLUSTER=` (default `pg`) and `NAMESPACE=` (default `def
 
 ### Scaling
 
-- **Up:** the StatefulSet gets more pods; each one is cloned by Patroni from the primary and starts streaming.
-- **Down:** the StatefulSet removes the highest-numbered pods. If the primary is among them, the operator
-  first asks Patroni to switch over to the most caught-up remaining replica that is streaming, and only
-  then shrinks the StatefulSet. A removed member's volume is deleted with it.
+Kubernetes generates a unique name for each instance. Run `kubectl get pgi` to find the actual names for the examples below.
+
+- Scaling up creates additional instances. Patroni clones the primary into each fresh volume.
+- Scaling down removes one confirmed replica at a time, preferring the one with the greatest reported lag. Deleting an instance deletes its Pod and PVC. Delete only the Pod to restart a member with the same data.
+- Configuration and image updates roll through replicas before a planned switchover. A single-member cluster has downtime during replacement.
+
+### Migrating an existing StatefulSet
+
+The instance controller release reports `MigrationRequired` while the old StatefulSet exists. **Do not delete the StatefulSet normally.** Its retention policy can delete the data volumes. Verify a database backup, pause external changes and confirm the desired replica count before proceeding. Run only one operator version at a time.
+
+With the instance release installed and the migration condition present, check the existing identities first. Substitute your context, namespace and cluster name.
+
+```sh
+python3 hack/migrate-statefulset.py --context k3d-operator --namespace default pg
+```
+
+Append `--apply` to perform the transfer. The script stages one instance per existing member, orphans the StatefulSet dependents, then attaches each bound PVC and Pod to its instance. Legacy names stay unchanged. Subsequent members use generated names. Reconciliation may scale or roll Pods immediately after the transfer. Monitor `kubectl get pgc,pgi,pods,pvc` in the same context and namespace.
+
+If interrupted, repeat the read-only check before resuming with `--apply`. The script refuses changed Pod or PVC identities. Investigate any mismatch before continuing. Never delete a staged instance to retry, since its PVC may already be attached.
 
 ### Failover
 
 Deleting or losing the primary pod: Patroni on it shuts PostgreSQL down, releases the leader lock, and a
 streaming replica takes over within seconds. If the pod or its node dies without a clean shutdown, a
-replica takes over once the lock expires (30 seconds). The StatefulSet recreates the pod, which rejoins as
+replica takes over once the lock expires (30 seconds). The instance controller recreates the pod, which rejoins as
 a replica (using `pg_rewind` if needed).
 
 Replication is asynchronous: if the primary crashes, writes it had not yet sent to a replica can be lost.
@@ -206,7 +221,7 @@ Objects the operator creates for a cluster `pg`:
 
 | Object | Purpose |
 |---|---|
-| `StatefulSet` `pg`, pods `pg-0` … `pg-N`, PVCs `data-pg-N` | The members |
+| `PostgresInstance` objects, same-name Pods and `data-<instance>` PVCs | The members |
 | `Service` `pg-primary` | Port 5432 of the primary |
 | `Service` `pg-replicas` | Port 5432 of the replicas |
 | `Service` `pg-pods` | Headless; stable DNS names for the pods |
@@ -235,10 +250,10 @@ On an existing cluster, first check the current limit and size the change for th
 memory available per pod. For example, to request 200 connections per member, run
 
 ```sh
-kubectl exec pg-0 -- psql -U postgres -Atc 'SHOW max_connections'
+kubectl exec pg-x7k2m -- psql -U postgres -Atc 'SHOW max_connections'
 kubectl patch pgc pg --type=merge -p '{"spec":{"maxConnections":200}}'
-kubectl exec pg-0 -- patronictl -c /etc/patroni/patroni.yml show-config pg
-kubectl exec pg-0 -- patronictl -c /etc/patroni/patroni.yml list
+kubectl exec pg-x7k2m -- patronictl -c /etc/patroni/patroni.yml show-config pg
+kubectl exec pg-x7k2m -- patronictl -c /etc/patroni/patroni.yml list
 ```
 
 The operator updates Patroni and automatically restarts PostgreSQL one member
@@ -324,7 +339,7 @@ all conditions, and recent reconciles. It never shows passwords.
 - `postgresVersion` cannot be upgraded in place.
 - Asynchronous replication only.
 - No backups or point-in-time recovery yet.
-- The operator calls Patroni's REST API on pod IPs to move the primary before a scale-down, so it must
+- The operator calls Patroni's REST API on pod IPs to move the primary during rolling updates, so it must
   run inside the cluster for that (`make run` on your laptop cannot reach pod IPs).
 
 ## Development
@@ -336,13 +351,12 @@ make generate      # regenerate DeepCopy code after changing types
 make run           # run the controller against your current kubeconfig (stop the in-cluster one first)
 ```
 
-Controller tests run against a real API server (envtest) without a StatefulSet controller or kubelet, so
-they create the pods themselves and play Patroni's part: role label, status annotation, readiness.
+Controller tests run against a real API server (envtest) and exercise both controllers. Tests simulate Patroni labels, status annotations and kubelet readiness.
 
 ```
-api/v1/                     PostgresCluster type
+api/v1/                     PostgresCluster and PostgresInstance types
 cmd/main.go                 manager entry point
-internal/controller/        postgrescluster controller and the objects it builds
+internal/controller/        cluster and instance controllers
 internal/patroni/           Patroni config, pod status parsing, REST client
 internal/ui/                dashboard
 images/postgres/            PostgreSQL + Patroni + PgBouncer image
@@ -359,7 +373,7 @@ config/                     Kustomize manifests (CRDs and RBAC are generated)
 | `kubectl`: connection refused to `0.0.0.0:<port>` | The k3d load balancer stopped. `docker start k3d-operator-serverlb`. |
 | Dashboard not on `localhost:8082` | Check the load balancer port mapping under [Dashboard](#dashboard). |
 | `k3d image import`: image is not a file | The image was never built. Run `make docker-build IMG=$IMG` first. |
-| Cluster stays `Scaling` after a scale-down | No streaming replica below the new size can take over the primary; the `Progressing` condition says why. |
+| Cluster stays `Scaling` after a scale-down | Check primary readiness, replica roles and terminating Pods. |
 | pgAdmin: password authentication failed on port 5432 | Port 5432 on your Mac may be another PostgreSQL. Use `make db-forward` and port `15432`. |
 
 ## License

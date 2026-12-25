@@ -198,6 +198,13 @@ func main() {
 		setupLog.Error(err, "Failed to create controller", "controller", "postgrescluster")
 		os.Exit(1)
 	}
+	if err := (&controller.PostgresInstanceReconciler{
+		Client: mgr.GetClient(),
+		Scheme: mgr.GetScheme(),
+	}).SetupWithManager(mgr); err != nil {
+		setupLog.Error(err, "Failed to create controller", "controller", "postgresinstance")
+		os.Exit(1)
+	}
 	// +kubebuilder:scaffold:builder
 
 	if uiAddr != "0" {

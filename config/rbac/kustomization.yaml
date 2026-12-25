@@ -22,6 +22,9 @@ resources:
 # default, aiding admins in cluster management. Those roles are
 # not used by the operator itself. You can comment the following lines
 # if you do not want those helpers be installed with your Project.
+- postgresinstance_admin_role.yaml
+- postgresinstance_editor_role.yaml
+- postgresinstance_viewer_role.yaml
 - postgrescluster_admin_role.yaml
 - postgrescluster_editor_role.yaml
 - postgrescluster_viewer_role.yaml

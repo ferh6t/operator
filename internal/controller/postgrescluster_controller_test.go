@@ -17,8 +17,10 @@ limitations under the License.
 package controller
 
 import (
+	"cmp"
 	"context"
 	"fmt"
+	"slices"
 	"sync"
 	"time"
 
@@ -94,40 +96,37 @@ var _ = Describe("PostgresCluster Controller", func() {
 		return pg
 	}
 
-	statefulSet := func(name string) *appsv1.StatefulSet {
-		sts := &appsv1.StatefulSet{}
-		Expect(k8sClient.Get(ctx, key(name), sts)).To(Succeed())
-		return sts
+	instances := func(name string) []webappv1.PostgresInstance {
+		list := &webappv1.PostgresInstanceList{}
+		Expect(k8sClient.List(ctx, list, client.InNamespace(namespace), client.MatchingLabels{webappv1.PostgresClusterLabel: name})).To(Succeed())
+		slices.SortFunc(list.Items, func(a, b webappv1.PostgresInstance) int { return cmp.Compare(a.Name, b.Name) })
+		return list.Items
 	}
-
-	// pod creates or updates member i the way the StatefulSet and Patroni
-	// would: labels, Patroni's status annotation, an address and readiness.
-	pod := func(cluster string, i int, role string, xlog int64, ready bool) {
-		name := fmt.Sprintf("%s-%d", cluster, i)
-		p := &corev1.Pod{}
-		err := k8sClient.Get(ctx, key(name), p)
-		if apierrors.IsNotFound(err) {
-			p = &corev1.Pod{
-				ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace,
-					Labels: map[string]string{webappv1.PostgresClusterLabel: cluster, patroniNameLabel: patroniNameValue}},
-				Spec: corev1.PodSpec{
-					NodeName:   "node-1",
-					Containers: []corev1.Container{{Name: "postgres", Image: "operator-postgres:16"}},
-				},
+	names := map[string][]string{}
+	memberName := func(name string, index int) string {
+		for _, i := range instances(name) {
+			if !slices.Contains(names[name], i.Name) {
+				names[name] = append(names[name], i.Name)
 			}
-			Expect(k8sClient.Create(ctx, p)).To(Succeed())
-		} else {
-			Expect(err).NotTo(HaveOccurred())
 		}
-
+		return names[name][index]
+	}
+	reconcileInstance := func(name string) *corev1.Pod {
+		r := &PostgresInstanceReconciler{Client: k8sClient, Scheme: k8sClient.Scheme()}
+		_, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: key(name)})
+		Expect(err).NotTo(HaveOccurred())
+		p := &corev1.Pod{}
+		Expect(k8sClient.Get(ctx, key(name), p)).To(Succeed())
+		return p
+	}
+	pod := func(cluster string, i int, role string, xlog int64, ready bool) {
+		p := reconcileInstance(memberName(cluster, i))
 		state := `"state":"running"`
 		if role == webappv1.RoleReplica && xlog > 0 {
 			state += `,"replication_state":"streaming"`
 		}
 		p.Labels[webappv1.RoleLabel] = role
-		p.Annotations = map[string]string{
-			patroni.StatusAnnotation: fmt.Sprintf(`{"role":%q,%s,"timeline":2,"xlog_location":%d}`, role, state, xlog),
-		}
+		p.Annotations[patroni.StatusAnnotation] = fmt.Sprintf(`{"role":%q,%s,"timeline":2,"xlog_location":%d}`, role, state, xlog)
 		Expect(k8sClient.Update(ctx, p)).To(Succeed())
 
 		status := corev1.ConditionFalse
@@ -149,7 +148,9 @@ var _ = Describe("PostgresCluster Controller", func() {
 			Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, pg))).To(Succeed())
 		}
 		// envtest has no garbage collector, so delete what the cluster owns.
-		objs := []client.Object{
+		items := instances(name)
+		objs := make([]client.Object, 0, 12+len(items))
+		objs = append(objs,
 			&appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace}},
 			&corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: name + "-credentials", Namespace: namespace}},
 			&corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: name + "-patroni", Namespace: namespace}},
@@ -158,12 +159,16 @@ var _ = Describe("PostgresCluster Controller", func() {
 			&corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace}},
 			&rbacv1.Role{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace}},
 			&rbacv1.RoleBinding{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace}},
-		}
+		)
 		for _, s := range []string{"-primary", "-replicas", "-pods", "-pooler"} {
 			objs = append(objs, &corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: name + s, Namespace: namespace}})
 		}
-		for i := range 6 {
-			objs = append(objs, &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("%s-%d", name, i), Namespace: namespace}})
+		for _, i := range items {
+			objs = append(objs, &i)
+		}
+		delete(names, name)
+		for _, obj := range []client.Object{&corev1.Pod{}, &corev1.PersistentVolumeClaim{}} {
+			Expect(k8sClient.DeleteAllOf(ctx, obj, client.InNamespace(namespace), client.MatchingLabels{webappv1.PostgresClusterLabel: name}, client.GracePeriodSeconds(0))).To(Succeed())
 		}
 		for _, o := range objs {
 			Expect(client.IgnoreNotFound(k8sClient.Delete(ctx, o, client.GracePeriodSeconds(0)))).To(Succeed())
@@ -190,7 +195,24 @@ var _ = Describe("PostgresCluster Controller", func() {
 		Expect(k8sClient.Update(ctx, pg)).To(Succeed())
 	}
 
-	It("creates the StatefulSet, Services, Secret, config and RBAC for Patroni", func() {
+	It("blocks parallel bootstrap alongside a legacy StatefulSet", func() {
+		const name = "pg-legacy"
+		DeferCleanup(cleanup, name)
+		pg := newCluster(name)
+		Expect(k8sClient.Create(ctx, pg)).To(Succeed())
+		legacy := &appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace}, Spec: appsv1.StatefulSetSpec{
+			ServiceName: name, Selector: &metav1.LabelSelector{MatchLabels: podLabels(pg)}, Template: corev1.PodTemplateSpec{ObjectMeta: metav1.ObjectMeta{Labels: podLabels(pg)}, Spec: corev1.PodSpec{Containers: []corev1.Container{{Name: "postgres", Image: "postgres:16"}}}},
+		}}
+		Expect(controllerutil.SetControllerReference(pg, legacy, k8sClient.Scheme())).To(Succeed())
+		Expect(k8sClient.Create(ctx, legacy)).To(Succeed())
+		r, _ := newReconciler()
+		pg = reconcileOnce(r, name)
+		Expect(meta.FindStatusCondition(pg.Status.Conditions, "Degraded").Reason).To(Equal("MigrationRequired"))
+		Expect(instances(name)).To(BeEmpty())
+		Expect(k8sClient.Get(ctx, key(name), legacy)).To(Succeed())
+	})
+
+	It("creates instances, Services, Secret, config and RBAC for Patroni", func() {
 		const name = "pg-create"
 		DeferCleanup(cleanup, name)
 		Expect(k8sClient.Create(ctx, newCluster(name))).To(Succeed())
@@ -234,29 +256,32 @@ var _ = Describe("PostgresCluster Controller", func() {
 		Expect(svc.Spec.ClusterIP).To(Equal(corev1.ClusterIPNone))
 
 		By("running 3 Patroni pods with their own volume")
-		sts := statefulSet(name)
-		Expect(*sts.Spec.Replicas).To(Equal(int32(3)))
-		Expect(metav1.IsControlledBy(sts, pg)).To(BeTrue())
-		Expect(sts.Spec.ServiceName).To(Equal(name + "-pods"))
-		Expect(sts.Spec.VolumeClaimTemplates[0].Spec.Resources.Requests.Storage().String()).To(Equal("1Gi"))
-		c := sts.Spec.Template.Spec.Containers[0]
-		Expect(c.Image).To(Equal("operator-postgres:16"))
-		Expect(c.Command[2]).To(HaveSuffix("exec patroni /etc/patroni/patroni.yml"))
-		Expect(sts.Spec.Template.Spec.ServiceAccountName).To(Equal(name))
-		Expect(sts.Spec.Template.Annotations).To(HaveKey(configHashAnnotation))
-
+		items := instances(name)
+		Expect(items).To(HaveLen(3))
+		for _, i := range items {
+			Expect(metav1.IsControlledBy(&i, pg)).To(BeTrue())
+			Expect(i.GenerateName).To(Equal(name + "-"))
+			p := reconcileInstance(i.Name)
+			Expect(metav1.IsControlledBy(p, &i)).To(BeTrue())
+			Expect(p.Spec.Subdomain).To(Equal(name + "-pods"))
+			Expect(p.Spec.ServiceAccountName).To(Equal(name))
+			Expect(p.Spec.Containers[0].Image).To(Equal("operator-postgres:16"))
+			Expect(p.Spec.Containers[0].Command[2]).To(HaveSuffix("exec patroni /etc/patroni/patroni.yml"))
+			Expect(p.Annotations).To(HaveKey(configHashAnnotation))
+			verifyPodRecovery(i, p, reconcileInstance)
+		}
 		By("reporting Creating while no pod is the primary")
 		Expect(pg.Status.Phase).To(Equal(webappv1.PostgresPhaseCreating))
 		Expect(pg.Status.Selector).To(ContainSubstring(webappv1.PostgresClusterLabel + "=" + name))
 		Expect(pg.Status.PrimaryService).To(Equal(name + "-primary"))
 
-		By("keeping the passwords and the StatefulSet on the next reconcile")
-		version := sts.ResourceVersion
+		By("keeping the passwords and instances on the next reconcile")
+		version := instances(name)[0].ResourceVersion
 		reconcileOnce(r, name)
 		again := &corev1.Secret{}
 		Expect(k8sClient.Get(ctx, key(name+"-credentials"), again)).To(Succeed())
 		Expect(again.Data[credPasswordKey]).To(Equal(creds.Data[credPasswordKey]))
-		Expect(statefulSet(name).ResourceVersion).To(Equal(version), "an unchanged spec must not update the StatefulSet")
+		Expect(instances(name)[0].ResourceVersion).To(Equal(version), "an unchanged spec must not update instances")
 	})
 
 	It("reports Running with Patroni's view of every pod", func() {
@@ -265,7 +290,7 @@ var _ = Describe("PostgresCluster Controller", func() {
 		r, _ := runningCluster(name)
 
 		pg := reconcileOnce(r, name)
-		Expect(pg.Status.Primary).To(Equal(name + "-0"))
+		Expect(pg.Status.Primary).To(Equal(memberName(name, 0)))
 		Expect(pg.Status.ReadyMembers).To(Equal(int32(3)))
 		Expect(meta.IsStatusConditionTrue(pg.Status.Conditions, "Available")).To(BeTrue())
 		Expect(meta.IsStatusConditionTrue(pg.Status.Conditions, "Initialized")).To(BeTrue())
@@ -305,7 +330,7 @@ var _ = Describe("PostgresCluster Controller", func() {
 		pod(name, 0, webappv1.RoleReplica, 0, false)
 		pod(name, 2, webappv1.RolePrimary, 6000, true)
 		pg := reconcileOnce(r, name)
-		Expect(pg.Status.Primary).To(Equal(name + "-2"))
+		Expect(pg.Status.Primary).To(Equal(memberName(name, 2)))
 		Expect(pg.Status.Phase).To(Equal(webappv1.PostgresPhaseDegraded))
 		Expect(meta.IsStatusConditionTrue(pg.Status.Conditions, "Available")).To(BeTrue(), "the new primary serves")
 
@@ -328,7 +353,7 @@ var _ = Describe("PostgresCluster Controller", func() {
 
 		pg = reconcileOnce(r, name)
 		Expect(pg.Spec.Replicas).To(Equal(int32(5)))
-		Expect(*statefulSet(name).Spec.Replicas).To(Equal(int32(5)))
+		Expect(instances(name)).To(HaveLen(5))
 		Expect(pg.Status.Phase).To(Equal(webappv1.PostgresPhaseScaling))
 		Expect(meta.IsStatusConditionTrue(pg.Status.Conditions, "Available")).To(BeTrue(), "the database keeps serving")
 
@@ -353,50 +378,31 @@ var _ = Describe("PostgresCluster Controller", func() {
 
 		setReplicas(name, 1)
 		pg := reconcileOnce(r, name)
-		Expect(*statefulSet(name).Spec.Replicas).To(Equal(int32(1)))
+		Expect(instances(name)).To(HaveLen(2))
 		Expect(fp.calls).To(BeEmpty())
 		Expect(pg.Status.Phase).To(Equal(webappv1.PostgresPhaseScaling))
 	})
-
-	It("moves the primary away before scaling it down", func() {
-		const name = "pg-handover"
+	It("keeps the elected primary regardless of its name", func() {
+		const name = "pg-keep"
 		DeferCleanup(cleanup, name)
 		r, fp := runningCluster(name)
 		pod(name, 0, webappv1.RoleReplica, 5000, true)
 		pod(name, 2, webappv1.RolePrimary, 5000, true)
-		reconcileOnce(r, name)
-
 		setReplicas(name, 2)
-
-		By("asking Patroni to hand over to the most caught-up remaining replica")
-		pg := reconcileOnce(r, name)
-		Expect(fp.calls).To(ConsistOf(fmt.Sprintf("true via 10.42.0.3: %s-2 -> %s-0", name, name)))
-		Expect(*statefulSet(name).Spec.Replicas).To(Equal(int32(3)), "the primary's pod stays until it has moved")
-		Expect(meta.FindStatusCondition(pg.Status.Conditions, "Progressing").Message).To(ContainSubstring("Moved the primary"))
-
-		By("scaling down once pg-0 is the primary")
-		pod(name, 0, webappv1.RolePrimary, 5000, true)
-		pod(name, 2, webappv1.RoleReplica, 5000, true)
 		reconcileOnce(r, name)
-		Expect(*statefulSet(name).Spec.Replicas).To(Equal(int32(2)))
-		Expect(fp.calls).To(HaveLen(1))
-	})
-
-	It("keeps the primary's pod while no replica can take over", func() {
-		const name = "pg-nocandidate"
-		DeferCleanup(cleanup, name)
-		r, fp := runningCluster(name)
-		pod(name, 0, webappv1.RoleReplica, 5000, false)
-		pod(name, 2, webappv1.RolePrimary, 5000, true)
-		reconcileOnce(r, name)
-
-		setReplicas(name, 1)
-		pg := reconcileOnce(r, name)
+		Expect(instances(name)).To(HaveLen(2))
+		Expect(instances(name)[1].Name).To(Equal(memberName(name, 2)))
 		Expect(fp.calls).To(BeEmpty())
-		Expect(*statefulSet(name).Spec.Replicas).To(Equal(int32(3)))
-		Expect(meta.FindStatusCondition(pg.Status.Conditions, "Progressing").Message).To(ContainSubstring("Waiting for a caught-up replica"))
 	})
-
+	It("waits for primary election before removing a replica", func() {
+		const name = "pg-wait"
+		DeferCleanup(cleanup, name)
+		r, _ := runningCluster(name)
+		pod(name, 0, webappv1.RoleReplica, 5000, true)
+		setReplicas(name, 2)
+		reconcileOnce(r, name)
+		Expect(instances(name)).To(HaveLen(3))
+	})
 	DescribeTable("restarts one healthy member at a time for max_connections", func(old string, order []int) {
 		const name = "pg-roll"
 		DeferCleanup(cleanup, name)
@@ -406,17 +412,12 @@ var _ = Describe("PostgresCluster Controller", func() {
 		Expect(k8sClient.Create(ctx, pg)).To(Succeed())
 		r, fp := newReconciler()
 		reconcileOnce(r, name)
-		sts := statefulSet(name)
-		sts.Status.ObservedGeneration = sts.Generation
-		sts.Status.ReadyReplicas = 3
-		sts.Status.Replicas = 3
-		Expect(k8sClient.Status().Update(ctx, sts)).To(Succeed())
 		fp.live = map[string]patroni.Instance{}
 		for i, role := range []string{"replica", "primary", "replica"} {
 			pod(name, i, role, 5000, true)
 			live := patroni.Instance{State: "running", Role: role, ReplicationState: "streaming", LastSeen: time.Now().Unix(), Pending: true,
 				Reasons: map[string]patroni.Change{"max_connections": {Old: old, New: "200"}}}
-			live.Patroni.Name = fmt.Sprintf("%s-%d", name, i)
+			live.Patroni.Name = memberName(name, i)
 			live.Patroni.Scope = name
 			fp.live[fmt.Sprintf("10.42.0.%d", i+1)] = live
 		}
@@ -445,7 +446,7 @@ var _ = Describe("PostgresCluster Controller", func() {
 		Expect(fp.restarts).To(HaveLen(3))
 	}, Entry("increase", "100", []int{0, 2, 1}), Entry("decrease", "500", []int{1, 0, 2}))
 
-	It("validates and reconciles maxConnections without rolling the StatefulSet", func() {
+	It("validates and reconciles maxConnections without rolling instances", func() {
 		const name = "pg-limit"
 		DeferCleanup(cleanup, name)
 		pg := newCluster(name)
@@ -459,22 +460,20 @@ var _ = Describe("PostgresCluster Controller", func() {
 		cm := &corev1.ConfigMap{}
 		Expect(k8sClient.Get(ctx, key(name+"-patroni"), cm)).To(Succeed())
 		Expect(cm.Data[patroni.ConfigFile]).To(ContainSubstring("max_connections: 200"))
-		before := statefulSet(name).Spec.Template.Annotations[configHashAnnotation]
+		before := instances(name)[0].Spec.ConfigHash
 		pod(name, 0, webappv1.RolePrimary, 5000, true)
 		*pg.Spec.MaxConnections = 150
 		Expect(k8sClient.Update(ctx, pg)).To(Succeed())
 		reconcileOnce(r, name)
 		Expect(fp.limit).To(Equal(int32(150)))
-		Expect(statefulSet(name).Spec.Template.Annotations[configHashAnnotation]).To(Equal(before))
+		Expect(instances(name)[0].Spec.ConfigHash).To(Equal(before))
 	})
 
 	It("restarts the pods when the config changes", func() {
 		const name = "pg-config"
 		DeferCleanup(cleanup, name)
-		Expect(k8sClient.Create(ctx, newCluster(name))).To(Succeed())
-		r, _ := newReconciler()
-		reconcileOnce(r, name)
-		before := statefulSet(name).Spec.Template.Annotations[configHashAnnotation]
+		r, _ := runningCluster(name)
+		before := instances(name)[1].Spec.ConfigHash
 
 		pg := &webappv1.PostgresCluster{}
 		Expect(k8sClient.Get(ctx, key(name), pg)).To(Succeed())
@@ -482,7 +481,16 @@ var _ = Describe("PostgresCluster Controller", func() {
 		Expect(k8sClient.Update(ctx, pg)).To(Succeed())
 		reconcileOnce(r, name)
 
-		Expect(statefulSet(name).Spec.Template.Annotations[configHashAnnotation]).NotTo(Equal(before))
+		Expect(instances(name)[1].Spec.ConfigHash).NotTo(Equal(before))
+		reconcileOnce(r, name)
+		Expect(instances(name)[0].Spec.ConfigHash).To(Equal(before))
+		Expect(instances(name)[2].Spec.ConfigHash).To(Equal(before))
+		ir := &PostgresInstanceReconciler{Client: k8sClient, Scheme: k8sClient.Scheme()}
+		_, err := ir.Reconcile(ctx, reconcile.Request{NamespacedName: key(memberName(name, 1))})
+		Expect(err).NotTo(HaveOccurred())
+		pod(name, 1, webappv1.RoleReplica, 5000, true)
+		reconcileOnce(r, name)
+		Expect(instances(name)[2].Spec.ConfigHash).NotTo(Equal(before))
 		cm := &corev1.ConfigMap{}
 		Expect(k8sClient.Get(ctx, key(name+"-patroni"), cm)).To(Succeed())
 		Expect(cm.Data[patroni.ConfigFile]).To(ContainSubstring("host all all 10.0.0.0/8 scram-sha-256"))
@@ -503,16 +511,16 @@ var _ = Describe("PostgresCluster Controller", func() {
 		Expect(k8sClient.Get(ctx, key(name), pg)).To(Succeed())
 		Expect(k8sClient.Delete(ctx, pg)).To(Succeed())
 
-		By("stopping the StatefulSet and waiting while pods run")
+		By("stopping instances and waiting while pods run")
 		res, err := r.Reconcile(ctx, reconcile.Request{NamespacedName: key(name)})
 		Expect(err).NotTo(HaveOccurred())
 		Expect(res.RequeueAfter).To(Equal(pgDeleteInterval))
-		Expect(apierrors.IsNotFound(k8sClient.Get(ctx, key(name), &appsv1.StatefulSet{}))).To(BeTrue())
+		Expect(instances(name)).To(BeEmpty())
 		Expect(k8sClient.Get(ctx, key(name+"-leader"), &corev1.ConfigMap{})).To(Succeed())
 
 		By("cleaning up once the pods are gone")
 		for i := range 3 {
-			p := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: fmt.Sprintf("%s-%d", name, i), Namespace: namespace}}
+			p := &corev1.Pod{ObjectMeta: metav1.ObjectMeta{Name: memberName(name, i), Namespace: namespace}}
 			Expect(k8sClient.Delete(ctx, p, client.GracePeriodSeconds(0))).To(Succeed())
 		}
 		_, err = r.Reconcile(ctx, reconcile.Request{NamespacedName: key(name)})
@@ -532,7 +540,7 @@ var _ = Describe("PostgresCluster Controller", func() {
 			Expect(k8sClient.Update(ctx, pg)).To(Succeed())
 			return reconcileOnce(r, name)
 		}
-		stsVersion := statefulSet(name).ResourceVersion
+		instanceVersion := instances(name)[0].ResourceVersion
 
 		By("creating the Deployment, Service and config with defaults")
 		pg := update(func(pg *webappv1.PostgresCluster) { pg.Spec.Pooler = &webappv1.PostgresPooler{} })
@@ -561,7 +569,7 @@ var _ = Describe("PostgresCluster Controller", func() {
 		reconcileOnce(r, name)
 		Expect(k8sClient.Get(ctx, key(name+"-pooler"), deploy)).To(Succeed())
 		Expect(deploy.ResourceVersion).To(Equal(version))
-		Expect(statefulSet(name).ResourceVersion).To(Equal(stsVersion), "the pooler must not restart PostgreSQL")
+		Expect(instances(name)[0].ResourceVersion).To(Equal(instanceVersion), "the pooler must not restart PostgreSQL")
 
 		By("reporting ready pods")
 		deploy.Status = appsv1.DeploymentStatus{ObservedGeneration: deploy.Generation, Replicas: 2, UpdatedReplicas: 2, ReadyReplicas: 2, AvailableReplicas: 2}

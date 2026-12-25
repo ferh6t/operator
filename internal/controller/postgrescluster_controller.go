@@ -22,11 +22,11 @@ import (
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"fmt"
 	"net"
 	"slices"
 	"strconv"
-	"strings"
 	"time"
 
 	appsv1 "k8s.io/api/apps/v1"
@@ -79,10 +79,11 @@ const (
 // cluster with the same name starts clean.
 const pgFinalizer = "webapp.ferh6t.github.io/postgrescluster-cleanup"
 
-// PostgresClusterReconciler runs Patroni and PostgreSQL in a StatefulSet.
+// PostgresClusterReconciler runs Patroni and PostgreSQL using PostgresInstances.
 type PostgresClusterReconciler struct {
 	client.Client
-	Scheme *runtime.Scheme
+	APIReader client.Reader
+	Scheme    *runtime.Scheme
 
 	// DefaultImage is used when spec.image is empty, with postgresVersion as
 	// the tag.
@@ -99,7 +100,8 @@ type PostgresClusterReconciler struct {
 // +kubebuilder:rbac:groups=webapp.ferh6t.github.io,resources=postgresclusters,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=webapp.ferh6t.github.io,resources=postgresclusters/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=webapp.ferh6t.github.io,resources=postgresclusters/finalizers,verbs=update
-// +kubebuilder:rbac:groups=apps,resources=statefulsets;deployments,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=apps,resources=statefulsets,verbs=get;delete
+// +kubebuilder:rbac:groups=apps,resources=deployments,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups="",resources=services,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups="",resources=secrets,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups="",resources=serviceaccounts,verbs=get;list;watch;create;update;patch
@@ -150,6 +152,12 @@ func (r *PostgresClusterReconciler) reconcile(ctx context.Context, req ctrl.Requ
 		}
 	}
 
+	if err := r.reader().Get(ctx, req.NamespacedName, &appsv1.StatefulSet{}); err == nil {
+		return r.degraded(ctx, pg, "MigrationRequired", fmt.Errorf("StatefulSet %s exists, migrate its data before switching to PostgresInstances", pg.Name))
+	} else if !apierrors.IsNotFound(err) {
+		return ctrl.Result{}, err
+	}
+
 	if err := validateSourceRanges(pg.Spec.AllowedSourceRanges); err != nil {
 		return r.degraded(ctx, pg, "InvalidSpec", err)
 	}
@@ -173,29 +181,19 @@ func (r *PostgresClusterReconciler) reconcile(ctx context.Context, req ctrl.Requ
 		return r.degraded(ctx, pg, "ServiceError", err)
 	}
 
-	pods, err := r.listPods(ctx, pg)
+	pods, err := listPods(ctx, r.reader(), pg)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
 	applyMembers(pg, pods)
 
-	sts := &appsv1.StatefulSet{}
-	if err := r.Get(ctx, client.ObjectKeyFromObject(pg), sts); client.IgnoreNotFound(err) != nil {
-		return ctrl.Result{}, err
-	}
-	current := pg.Spec.Replicas
-	if sts.Spec.Replicas != nil {
-		current = *sts.Spec.Replicas
-	}
-	replicas, waiting := r.replicasToRun(ctx, pg, pods, current, creds[credPatroniKey])
-
-	if err := r.ensureStatefulSet(ctx, pg, replicas, configHash); err != nil {
-		l.Error(err, "Failed to reconcile StatefulSet")
-		return r.degraded(ctx, pg, "StatefulSetError", err)
+	replicas, waiting, err := r.ensureInstances(ctx, pg, pods, configHash, creds[credPatroniKey])
+	if err != nil {
+		return r.degraded(ctx, pg, "InstanceError", err)
 	}
 	r.reconcilePooler(ctx, pg, creds[credPasswordKey])
 	if pg.Spec.MaxConnections != nil && waiting == "" {
-		waiting, err = r.reconcileConnections(ctx, pg, sts, creds[credPatroniKey])
+		waiting, err = r.reconcileConnections(ctx, pg, creds[credPatroniKey])
 		if err != nil {
 			meta.RemoveStatusCondition(&pg.Status.Conditions, restartCondition)
 			return r.degraded(ctx, pg, "ConnectionLimitError", err)
@@ -207,55 +205,120 @@ func (r *PostgresClusterReconciler) reconcile(ctx context.Context, req ctrl.Requ
 	return r.report(ctx, pg, len(pods), replicas, waiting)
 }
 
-// replicasToRun returns the StatefulSet size to set now. Scaling down removes
-// the highest-numbered pods, so if the primary is among them, it first moves
-// to the most caught-up remaining replica and the size stays until it has.
-// waiting says why the size is held back.
-func (r *PostgresClusterReconciler) replicasToRun(ctx context.Context, pg *webappv1.PostgresCluster, pods []corev1.Pod, current int32, password string) (int32, string) {
-	want := pg.Spec.Replicas
-	primary := pg.Status.Primary
-	if want >= current || primary == "" || podOrdinal(pg.Name, primary) < int(want) {
-		return want, ""
+// Generated names require a consistent read after creates to avoid over-scaling.
+func (r *PostgresClusterReconciler) reader() client.Reader {
+	if r.APIReader != nil {
+		return r.APIReader
 	}
-
-	candidate := switchoverCandidate(pg, int(want))
-	if candidate == "" {
-		return current, fmt.Sprintf("Waiting for a caught-up replica below %s-%d to take over from primary %s before scaling down", pg.Name, want, primary)
-	}
-	host := ""
-	for _, p := range pods {
-		if p.Name == primary {
-			host = p.Status.PodIP
-		}
-	}
-	if host == "" {
-		return current, fmt.Sprintf("Waiting for the address of primary %s before scaling down", primary)
-	}
-	if err := r.patroniClient().Switchover(ctx, host, password, primary, candidate); err != nil {
-		logf.FromContext(ctx).Error(err, "Could not move the primary before scaling down", "from", primary, "to", candidate)
-		return current, err.Error()
-	}
-	logf.FromContext(ctx).Info("Moved the primary before scaling down", "from", primary, "to", candidate)
-	return current, fmt.Sprintf("Moved the primary from %s to %s before scaling down", primary, candidate)
+	return r.Client
 }
 
-// switchoverCandidate picks the ready, streaming replica below index limit
-// with the least lag, or "" when there is none.
-func switchoverCandidate(pg *webappv1.PostgresCluster, limit int) string {
-	best, bestLag := "", int64(0)
-	for _, m := range pg.Status.Members {
-		if m.Name == pg.Status.Primary || !memberHealthy(&m, pg.Status.Primary) || podOrdinal(pg.Name, m.Name) >= limit {
-			continue
+func (r *PostgresClusterReconciler) instances(ctx context.Context, pg *webappv1.PostgresCluster) ([]webappv1.PostgresInstance, error) {
+	list := &webappv1.PostgresInstanceList{}
+	if err := r.reader().List(ctx, list, client.InNamespace(pg.Namespace)); err != nil {
+		return nil, err
+	}
+	return slices.DeleteFunc(list.Items, func(i webappv1.PostgresInstance) bool { return !metav1.IsControlledBy(&i, pg) }), nil
+}
+
+func (r *PostgresClusterReconciler) ensureInstances(ctx context.Context, pg *webappv1.PostgresCluster, pods []corev1.Pod, hash, password string) (int32, string, error) {
+	items, err := r.instances(ctx, pg)
+	if err != nil {
+		return 0, "", err
+	}
+	n := int32(len(items))
+	want := pg.Spec.Replicas
+	desired := webappv1.PostgresInstanceSpec{ClusterName: pg.Name, Image: r.image(pg), ConfigHash: hash}
+	byName := map[string]*webappv1.PostgresInstance{}
+	for j := range items {
+		i := &items[j]
+		if !i.DeletionTimestamp.IsZero() {
+			return n, "Waiting for instance deletion", nil
 		}
-		lag := int64(1 << 62)
-		if m.LagBytes != nil {
-			lag = *m.LagBytes
-		}
-		if best == "" || lag < bestLag {
-			best, bestLag = m.Name, lag
+		byName[i.Name] = i
+	}
+	for j := range pods {
+		p := &pods[j]
+		if i := byName[p.Name]; i == nil || !metav1.IsControlledBy(p, i) {
+			return n, "Waiting for previous member Pods to stop", nil
 		}
 	}
-	return best
+	for n < want {
+		i := &webappv1.PostgresInstance{ObjectMeta: metav1.ObjectMeta{GenerateName: pg.Name + "-", Namespace: pg.Namespace, Labels: ownedLabels(pg)}, Spec: desired}
+		if err := controllerutil.SetControllerReference(pg, i, r.Scheme); err != nil {
+			return n, "", err
+		}
+		if err := r.Create(ctx, i); err != nil {
+			return n, "", err
+		}
+		n++
+	}
+	if n > want {
+		// Remove one confirmed replica per pass, preferring the most lagged.
+		var victim *webappv1.PostgresMember
+		healthyPrimary := false
+		for j := range pg.Status.Members {
+			m := &pg.Status.Members[j]
+			if m.Name == pg.Status.Primary {
+				healthyPrimary = m.Ready && m.Role == webappv1.RolePrimary
+				continue
+			}
+			if m.Role != webappv1.RoleReplica || pods[j].Labels[webappv1.RoleLabel] != webappv1.RoleReplica {
+				continue
+			}
+			if victim == nil || (m.LagBytes != nil && (victim.LagBytes == nil || *m.LagBytes > *victim.LagBytes)) {
+				victim = m
+			}
+		}
+		if !healthyPrimary || victim == nil {
+			return n, "Waiting for a healthy primary and a confirmed replica", nil
+		}
+		i := byName[victim.Name]
+		return n, "Removing replica " + i.Name, r.Delete(ctx, i, client.Preconditions{UID: &i.UID})
+	}
+	return r.rollInstances(ctx, pg, pods, byName, desired, password)
+}
+
+// rollInstances updates replicas first, then the former primary.
+func (r *PostgresClusterReconciler) rollInstances(ctx context.Context, pg *webappv1.PostgresCluster, pods []corev1.Pod, byName map[string]*webappv1.PostgresInstance, desired webappv1.PostgresInstanceSpec, password string) (int32, string, error) {
+	n, want := pg.Spec.Replicas, pg.Spec.Replicas
+	// Change one instance at a time. Wait for its replacement Pod to
+	// stream before moving on, and switch leadership before updating the primary.
+	var target *webappv1.PostgresInstance
+	var candidate, host string
+	var unready bool
+	for j := range pods {
+		p := &pods[j]
+		i := byName[p.Name]
+		if !p.DeletionTimestamp.IsZero() || !matchesInstance(p, i.Spec) {
+			return n, "Waiting for Pod " + p.Name, nil
+		}
+		if p.Name == pg.Status.Primary {
+			host = p.Status.PodIP
+		} else {
+			candidate = p.Name
+		}
+		if i.Spec != desired && (target == nil || target.Name == pg.Status.Primary || !podReady(p)) {
+			target = i
+			unready = !podReady(p)
+		}
+	}
+	if target == nil {
+		return n, "", nil
+	}
+	// A broken image can prevent initial readiness. Permit a corrected
+	// spec to repair that Pod without taking down another healthy member.
+	if !unready && (pg.Status.Primary == "" || pg.Status.ReadyMembers != want || len(pods) != int(want)) {
+		return n, "Waiting for healthy members before updating", nil
+	}
+	if target.Name == pg.Status.Primary && want > 1 {
+		if candidate == "" || host == "" {
+			return n, "Waiting for switchover candidate", nil
+		}
+		return n, "Switching primary before update", r.patroniClient().Switchover(ctx, host, password, target.Name, candidate)
+	}
+	target.Spec = desired
+	return n, "Updating instance " + target.Name, r.Update(ctx, target)
 }
 
 // report sets phase and conditions from the members, saves status and says
@@ -293,7 +356,7 @@ func (r *PostgresClusterReconciler) report(ctx context.Context, pg *webappv1.Pos
 		meta.RemoveStatusCondition(&pg.Status.Conditions, "Degraded")
 		after = pgHealthInterval
 		if waiting != "" {
-			setPGCondition(pg, "Progressing", metav1.ConditionTrue, "UpdatingConnections", waiting)
+			setPGCondition(pg, "Progressing", metav1.ConditionTrue, "UpdatingMembers", waiting)
 			after = pgWaitInterval
 		}
 	case scaling:
@@ -322,15 +385,15 @@ func wasRunning(pg *webappv1.PostgresCluster) bool {
 	return meta.IsStatusConditionTrue(pg.Status.Conditions, "Initialized")
 }
 
-// listPods returns the cluster's pods, lowest index first.
-func (r *PostgresClusterReconciler) listPods(ctx context.Context, pg *webappv1.PostgresCluster) ([]corev1.Pod, error) {
+// listPods returns the cluster's pods, sorted by name.
+func listPods(ctx context.Context, reader client.Reader, pg *webappv1.PostgresCluster) ([]corev1.Pod, error) {
 	list := &corev1.PodList{}
-	if err := r.List(ctx, list, client.InNamespace(pg.Namespace), client.MatchingLabels(podLabels(pg))); err != nil {
+	if err := reader.List(ctx, list, client.InNamespace(pg.Namespace), client.MatchingLabels(podLabels(pg))); err != nil {
 		return nil, err
 	}
 	pods := list.Items
 	slices.SortFunc(pods, func(a, b corev1.Pod) int {
-		return cmp.Or(podOrdinal(pg.Name, a.Name)-podOrdinal(pg.Name, b.Name), cmp.Compare(a.Name, b.Name))
+		return cmp.Compare(a.Name, b.Name)
 	})
 	return pods, nil
 }
@@ -391,17 +454,6 @@ func podReady(p *corev1.Pod) bool {
 		}
 	}
 	return false
-}
-
-// podOrdinal returns the index in a pod name like pg-2. A name that is not
-// <cluster>-<index> gets a high index.
-func podOrdinal(cluster, name string) int {
-	rest, found := strings.CutPrefix(name, cluster+"-")
-	i, err := strconv.Atoi(rest)
-	if !found || err != nil || i < 0 {
-		return 1 << 20
-	}
-	return i
 }
 
 // ensureCredentials returns the passwords, generating any that are missing.
@@ -477,12 +529,16 @@ func (r *PostgresClusterReconciler) ensureConfig(ctx context.Context, pg *webapp
 		ReplicaValue:        webappv1.RoleReplica,
 		AllowedSourceRanges: pg.Spec.AllowedSourceRanges,
 	}
-	// Bootstrap-only changes must not trigger an unordered StatefulSet restart.
+	// Bootstrap-only changes must not trigger a Pod restart.
 	data, err := patroni.Render(cfg)
 	if err != nil {
 		return "", err
 	}
-	sum := sha256.Sum256(data)
+	resources, err := json.Marshal(pg.Spec.Resources)
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(append(data, resources...))
 	if pg.Spec.MaxConnections != nil {
 		cfg.MaxConnections = pg.Spec.MaxConnections
 		data, err = patroni.Render(cfg)
@@ -550,15 +606,6 @@ func (r *PostgresClusterReconciler) ensureServices(ctx context.Context, pg *weba
 	return nil
 }
 
-// ensureStatefulSet creates or updates the StatefulSet with the given size.
-func (r *PostgresClusterReconciler) ensureStatefulSet(ctx context.Context, pg *webappv1.PostgresCluster, replicas int32, configHash string) error {
-	sts := &appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: pg.Name, Namespace: pg.Namespace}}
-	return r.createOrUpdate(ctx, pg, sts, func() error {
-		mutateStatefulSet(sts, pg, r.image(pg), replicas, configHash)
-		return nil
-	})
-}
-
 // createOrUpdate creates or updates an object the cluster owns.
 func (r *PostgresClusterReconciler) createOrUpdate(ctx context.Context, pg *webappv1.PostgresCluster, obj client.Object, mutate func() error) error {
 	op, err := controllerutil.CreateOrUpdate(ctx, r.Client, obj, func() error {
@@ -586,11 +633,25 @@ func (r *PostgresClusterReconciler) finalize(ctx context.Context, pg *webappv1.P
 	}
 
 	// Patroni recreates its ConfigMaps while it runs, so stop it first.
-	sts := &appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: pg.Name, Namespace: pg.Namespace}}
-	if err := r.Delete(ctx, sts, client.PropagationPolicy(metav1.DeletePropagationBackground)); client.IgnoreNotFound(err) != nil {
+	items, err := r.instances(ctx, pg)
+	if err != nil {
 		return ctrl.Result{}, err
 	}
-	pods, err := r.listPods(ctx, pg)
+	for j := range items {
+		i := &items[j]
+		if err := r.Delete(ctx, i, client.Preconditions{UID: &i.UID}); client.IgnoreNotFound(err) != nil {
+			return ctrl.Result{}, err
+		}
+	}
+	legacy := &appsv1.StatefulSet{}
+	if err := r.reader().Get(ctx, client.ObjectKeyFromObject(pg), legacy); err == nil && metav1.IsControlledBy(legacy, pg) {
+		if err := r.Delete(ctx, legacy, client.Preconditions{UID: &legacy.UID}); client.IgnoreNotFound(err) != nil {
+			return ctrl.Result{}, err
+		}
+	} else if client.IgnoreNotFound(err) != nil {
+		return ctrl.Result{}, err
+	}
+	pods, err := listPods(ctx, r.reader(), pg)
 	if err != nil {
 		return ctrl.Result{}, err
 	}
@@ -689,10 +750,11 @@ func generatePassword() string {
 }
 
 // SetupWithManager sets up the controller with the Manager. Pods are owned
-// by the StatefulSet, not the cluster, so they are watched by label: Patroni
+// by PostgresInstances, not the cluster, so they are watched by label: Patroni
 // changing a pod's role or status annotation updates the cluster status
 // right away.
 func (r *PostgresClusterReconciler) SetupWithManager(mgr ctrl.Manager) error {
+	r.APIReader = mgr.GetAPIReader()
 	toCluster := handler.EnqueueRequestsFromMapFunc(func(_ context.Context, o client.Object) []reconcile.Request {
 		name := o.GetLabels()[webappv1.PostgresClusterLabel]
 		if name == "" {
@@ -706,7 +768,7 @@ func (r *PostgresClusterReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	})
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&webappv1.PostgresCluster{}).
-		Owns(&appsv1.StatefulSet{}).
+		Owns(&webappv1.PostgresInstance{}).
 		Owns(&appsv1.Deployment{}).
 		Owns(&corev1.Service{}).
 		Owns(&corev1.Secret{}).

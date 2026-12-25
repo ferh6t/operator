@@ -22,7 +22,6 @@ import (
 	"strconv"
 	"time"
 
-	appsv1 "k8s.io/api/apps/v1"
 	"k8s.io/apimachinery/pkg/api/meta"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"sigs.k8s.io/controller-runtime/pkg/client"
@@ -34,7 +33,7 @@ import (
 
 const restartCondition = "ConnectionRestartPending"
 
-func (r *PostgresClusterReconciler) reconcileConnections(ctx context.Context, pg *webappv1.PostgresCluster, sts *appsv1.StatefulSet, password string) (string, error) {
+func (r *PostgresClusterReconciler) reconcileConnections(ctx context.Context, pg *webappv1.PostgresCluster, password string) (string, error) {
 	pc := r.patroniClient()
 	for _, m := range pg.Status.Members {
 		if m.Name == pg.Status.Primary && m.Ready && m.PodIP != "" {
@@ -44,8 +43,7 @@ func (r *PostgresClusterReconciler) reconcileConnections(ctx context.Context, pg
 		}
 	}
 	if pg.Status.Primary == "" || len(pg.Status.Members) != int(pg.Spec.Replicas) ||
-		pg.Status.ReadyMembers != pg.Spec.Replicas || sts.Status.ReadyReplicas != pg.Spec.Replicas ||
-		sts.Status.ObservedGeneration != sts.Generation || sts.Status.CurrentRevision != sts.Status.UpdateRevision {
+		pg.Status.ReadyMembers != pg.Spec.Replicas {
 		return "", nil
 	}
 	target, err := nextRestart(ctx, pc, pg)

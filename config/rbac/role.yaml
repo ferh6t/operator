@@ -20,16 +20,17 @@ rules:
 - apiGroups:
   - ""
   resources:
-  - pods
+  - persistentvolumeclaims
   verbs:
+  - create
+  - delete
   - get
   - list
-  - patch
-  - update
   - watch
 - apiGroups:
   - ""
   resources:
+  - pods
   - secrets
   - services
   verbs:
@@ -55,7 +56,6 @@ rules:
   - apps
   resources:
   - deployments
-  - statefulsets
   verbs:
   - create
   - delete
@@ -64,6 +64,13 @@ rules:
   - patch
   - update
   - watch
+- apiGroups:
+  - apps
+  resources:
+  - statefulsets
+  verbs:
+  - delete
+  - get
 - apiGroups:
   - rbac.authorization.k8s.io
   resources:
@@ -80,6 +87,7 @@ rules:
   - webapp.ferh6t.github.io
   resources:
   - postgresclusters
+  - postgresinstances
   verbs:
   - create
   - delete
@@ -92,12 +100,14 @@ rules:
   - webapp.ferh6t.github.io
   resources:
   - postgresclusters/finalizers
+  - postgresinstances/finalizers
   verbs:
   - update
 - apiGroups:
   - webapp.ferh6t.github.io
   resources:
   - postgresclusters/status
+  - postgresinstances/status
   verbs:
   - get
   - patch
