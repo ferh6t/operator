@@ -185,7 +185,7 @@ function renderPostgres(list) {
         <span class="fact">Primary <strong>${esc(st.primary) || "–"}</strong></span>
         <span class="fact">Ready <strong>${st.readyMembers ?? 0} / ${pg.replicas}</strong></span>
         <span class="fact">PostgreSQL ${esc(pg.postgresVersion)} · ${esc(pg.storage)} per member${pg.maxConnections ? ` · Target: ${pg.maxConnections} connections per member` : ""}${pg.image ? ` · <span class="mono">${esc(pg.image)}</span>` : ""}</span>
-        <span class="fact">Connect <span class="mono">${esc(st.primaryService) || "–"}:5432</span></span>
+        <span class="fact">Connect <span class="mono">${esc(st.primaryService) || "–"}:5432</span>${st.poolerService ? ` · pooled <span class="mono">${esc(st.poolerService)}:6432</span>` : ""}</span>
         <span class="fact">Last reconcile ${lr ? ago(lr.time) + " · " + ms(lr.durationNs) : "–"} ${resultPill(lr)}</span>
       </div>
       <div class="scroll"><table>

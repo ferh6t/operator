@@ -99,9 +99,9 @@ type PostgresClusterReconciler struct {
 // +kubebuilder:rbac:groups=webapp.ferh6t.github.io,resources=postgresclusters,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups=webapp.ferh6t.github.io,resources=postgresclusters/status,verbs=get;update;patch
 // +kubebuilder:rbac:groups=webapp.ferh6t.github.io,resources=postgresclusters/finalizers,verbs=update
-// +kubebuilder:rbac:groups=apps,resources=statefulsets,verbs=get;list;watch;create;update;patch;delete
+// +kubebuilder:rbac:groups=apps,resources=statefulsets;deployments,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups="",resources=services,verbs=get;list;watch;create;update;patch;delete
-// +kubebuilder:rbac:groups="",resources=secrets,verbs=get;list;watch;create;update;patch
+// +kubebuilder:rbac:groups="",resources=secrets,verbs=get;list;watch;create;update;patch;delete
 // +kubebuilder:rbac:groups="",resources=serviceaccounts,verbs=get;list;watch;create;update;patch
 // +kubebuilder:rbac:groups=rbac.authorization.k8s.io,resources=roles;rolebindings,verbs=get;list;watch;create;update;patch
 // The two rules below are also what the Role for Patroni grants, and
@@ -193,6 +193,7 @@ func (r *PostgresClusterReconciler) reconcile(ctx context.Context, req ctrl.Requ
 		l.Error(err, "Failed to reconcile StatefulSet")
 		return r.degraded(ctx, pg, "StatefulSetError", err)
 	}
+	r.reconcilePooler(ctx, pg, creds[credPasswordKey])
 	if pg.Spec.MaxConnections != nil && waiting == "" {
 		waiting, err = r.reconcileConnections(ctx, pg, sts, creds[credPatroniKey])
 		if err != nil {
@@ -706,6 +707,7 @@ func (r *PostgresClusterReconciler) SetupWithManager(mgr ctrl.Manager) error {
 	return ctrl.NewControllerManagedBy(mgr).
 		For(&webappv1.PostgresCluster{}).
 		Owns(&appsv1.StatefulSet{}).
+		Owns(&appsv1.Deployment{}).
 		Owns(&corev1.Service{}).
 		Owns(&corev1.Secret{}).
 		Owns(&corev1.ConfigMap{}).

@@ -13,6 +13,8 @@ spec:
   postgresVersion: "16"
   # Optional per-member limit. Changing it requires PostgreSQL restarts.
   # maxConnections: 200
+  # Optional PgBouncer in front of the primary, at pg-pooler:6432.
+  # pooler: {}
   storage:
     size: 1Gi
   resources:

@@ -89,6 +89,109 @@ spec:
                 maximum: 10000
                 minimum: 25
                 type: integer
+              pooler:
+                description: |-
+                  pooler runs PgBouncer in front of the primary, reachable through the
+                  Service <name>-pooler on port 6432. Omit it to run without a pooler. The
+                  pods use the cluster's image, which must contain pgbouncer. With
+                  allowedSourceRanges set, the ranges must include the pooler's pods.
+                properties:
+                  defaultPoolSize:
+                    default: 20
+                    description: |-
+                      defaultPoolSize is the number of PostgreSQL connections each PgBouncer
+                      pod may open per user and database. Keep the total over all pods, users
+                      and databases below max_connections.
+                    format: int32
+                    maximum: 10000
+                    minimum: 1
+                    type: integer
+                  maxClientConnections:
+                    default: 1000
+                    description: maxClientConnections is the number of clients each
+                      PgBouncer pod accepts.
+                    format: int32
+                    maximum: 50000
+                    minimum: 1
+                    type: integer
+                  poolMode:
+                    default: transaction
+                    description: |-
+                      poolMode says when a PostgreSQL connection goes back to the pool: after
+                      every transaction, or when the client disconnects (session). Transaction
+                      pooling does not support session features such as SET, LISTEN, temporary
+                      tables and session advisory locks.
+                    enum:
+                    - transaction
+                    - session
+                    type: string
+                  replicas:
+                    default: 2
+                    description: replicas is the number of PgBouncer pods.
+                    format: int32
+                    maximum: 16
+                    minimum: 1
+                    type: integer
+                  resources:
+                    description: resources of the PgBouncer container.
+                    properties:
+                      claims:
+                        description: |-
+                          Claims lists the names of resources, defined in spec.resourceClaims,
+                          that are used by this container.
+
+                          This field depends on the
+                          DynamicResourceAllocation feature gate.
+
+                          This field is immutable. It can only be set for containers.
+                        items:
+                          description: ResourceClaim references one entry in PodSpec.ResourceClaims.
+                          properties:
+                            name:
+                              description: |-
+                                Name must match the name of one entry in pod.spec.resourceClaims of
+                                the Pod where this field is used. It makes that resource available
+                                inside a container.
+                              type: string
+                            request:
+                              description: |-
+                                Request is the name chosen for a request in the referenced claim.
+                                If empty, everything from the claim is made available, otherwise
+                                only the result of this request.
+                              type: string
+                          required:
+                          - name
+                          type: object
+                        type: array
+                        x-kubernetes-list-map-keys:
+                        - name
+                        x-kubernetes-list-type: map
+                      limits:
+                        additionalProperties:
+                          anyOf:
+                          - type: integer
+                          - type: string
+                          pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                          x-kubernetes-int-or-string: true
+                        description: |-
+                          Limits describes the maximum amount of compute resources allowed.
+                          More info: https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/
+                        type: object
+                      requests:
+                        additionalProperties:
+                          anyOf:
+                          - type: integer
+                          - type: string
+                          pattern: ^(\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))(([KMGTPE]i)|[numkMGTPE]|([eE](\+|-)?(([0-9]+(\.[0-9]*)?)|(\.[0-9]+))))?$
+                          x-kubernetes-int-or-string: true
+                        description: |-
+                          Requests describes the minimum amount of compute resources required.
+                          If Requests is omitted for a container, it defaults to Limits if that is explicitly specified,
+                          otherwise to an implementation-defined value. Requests cannot exceed Limits.
+                          More info: https://kubernetes.io/docs/concepts/configuration/manage-resources-containers/
+                        type: object
+                    type: object
+                type: object
               postgresVersion:
                 default: "16"
                 description: postgresVersion is the PostgreSQL major version.
@@ -197,8 +300,9 @@ spec:
               conditions:
                 description: |-
                   conditions represent the current state of the PostgresCluster.
-                  Types: "Available", "Progressing", "Degraded", and "Initialized"
-                  (True once every member has been running).
+                  Types: "Available", "Progressing", "Degraded", "Initialized"
+                  (True once every member has been running), and "PoolerReady" (only with
+                  spec.pooler).
                 items:
                   description: Condition contains details for one aspect of the current
                     state of this API Resource.
@@ -313,6 +417,10 @@ spec:
               phase:
                 description: 'phase is a short summary: Creating, Running, Scaling
                   or Degraded.'
+                type: string
+              poolerService:
+                description: poolerService is the Service of PgBouncer. Empty without
+                  a pooler.
                 type: string
               primary:
                 description: primary is the name of the pod that currently accepts

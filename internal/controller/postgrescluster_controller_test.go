@@ -153,11 +153,13 @@ var _ = Describe("PostgresCluster Controller", func() {
 			&appsv1.StatefulSet{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace}},
 			&corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: name + "-credentials", Namespace: namespace}},
 			&corev1.ConfigMap{ObjectMeta: metav1.ObjectMeta{Name: name + "-patroni", Namespace: namespace}},
+			&appsv1.Deployment{ObjectMeta: metav1.ObjectMeta{Name: name + "-pooler", Namespace: namespace}},
+			&corev1.Secret{ObjectMeta: metav1.ObjectMeta{Name: name + "-pooler", Namespace: namespace}},
 			&corev1.ServiceAccount{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace}},
 			&rbacv1.Role{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace}},
 			&rbacv1.RoleBinding{ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: namespace}},
 		}
-		for _, s := range []string{"-primary", "-replicas", "-pods"} {
+		for _, s := range []string{"-primary", "-replicas", "-pods", "-pooler"} {
 			objs = append(objs, &corev1.Service{ObjectMeta: metav1.ObjectMeta{Name: name + s, Namespace: namespace}})
 		}
 		for i := range 6 {
@@ -517,6 +519,99 @@ var _ = Describe("PostgresCluster Controller", func() {
 		Expect(err).NotTo(HaveOccurred())
 		Expect(apierrors.IsNotFound(k8sClient.Get(ctx, key(name+"-leader"), &corev1.ConfigMap{}))).To(BeTrue())
 		Expect(apierrors.IsNotFound(k8sClient.Get(ctx, key(name), pg))).To(BeTrue())
+	})
+
+	It("runs PgBouncer in front of the primary and removes it again", func() {
+		const name = "pg-pooler"
+		DeferCleanup(cleanup, name)
+		r, _ := runningCluster(name)
+		update := func(change func(*webappv1.PostgresCluster)) *webappv1.PostgresCluster {
+			pg := &webappv1.PostgresCluster{}
+			Expect(k8sClient.Get(ctx, key(name), pg)).To(Succeed())
+			change(pg)
+			Expect(k8sClient.Update(ctx, pg)).To(Succeed())
+			return reconcileOnce(r, name)
+		}
+		stsVersion := statefulSet(name).ResourceVersion
+
+		By("creating the Deployment, Service and config with defaults")
+		pg := update(func(pg *webappv1.PostgresCluster) { pg.Spec.Pooler = &webappv1.PostgresPooler{} })
+		Expect(pg.Status.PoolerService).To(Equal(name + "-pooler"))
+		Expect(meta.IsStatusConditionFalse(pg.Status.Conditions, poolerCondition)).To(BeTrue())
+		Expect(pg.Status.Phase).To(Equal(webappv1.PostgresPhaseRunning), "the database runs without its pooler")
+		deploy := &appsv1.Deployment{}
+		Expect(k8sClient.Get(ctx, key(name+"-pooler"), deploy)).To(Succeed())
+		Expect(*deploy.Spec.Replicas).To(Equal(int32(2)))
+		Expect(deploy.Spec.Template.Spec.Containers[0].Image).To(Equal("operator-postgres:16"))
+		Expect(deploy.Spec.Template.Labels).NotTo(HaveKeyWithValue(patroniNameLabel, patroniNameValue), "must not count as a member")
+		svc := &corev1.Service{}
+		Expect(k8sClient.Get(ctx, key(name+"-pooler"), svc)).To(Succeed())
+		Expect(svc.Spec.Selector).To(Equal(deploy.Spec.Selector.MatchLabels))
+		cfg, creds := &corev1.Secret{}, &corev1.Secret{}
+		Expect(k8sClient.Get(ctx, key(name+"-pooler"), cfg)).To(Succeed())
+		Expect(k8sClient.Get(ctx, key(name+"-credentials"), creds)).To(Succeed())
+		ini := string(cfg.Data["pgbouncer.ini"])
+		Expect(ini).To(ContainSubstring("host=" + name + "-primary.default.svc port=5432"))
+		Expect(ini).To(ContainSubstring("pool_mode = transaction\ndefault_pool_size = 20\nmax_client_conn = 1000\n"))
+		Expect(ini).NotTo(ContainSubstring("%!"))
+		Expect(string(cfg.Data["userlist.txt"])).To(Equal(fmt.Sprintf("\"postgres\" %q\n", creds.Data[credPasswordKey])))
+
+		By("leaving everything alone when nothing changed")
+		version := deploy.ResourceVersion
+		reconcileOnce(r, name)
+		Expect(k8sClient.Get(ctx, key(name+"-pooler"), deploy)).To(Succeed())
+		Expect(deploy.ResourceVersion).To(Equal(version))
+		Expect(statefulSet(name).ResourceVersion).To(Equal(stsVersion), "the pooler must not restart PostgreSQL")
+
+		By("reporting ready pods")
+		deploy.Status = appsv1.DeploymentStatus{ObservedGeneration: deploy.Generation, Replicas: 2, UpdatedReplicas: 2, ReadyReplicas: 2, AvailableReplicas: 2}
+		Expect(k8sClient.Status().Update(ctx, deploy)).To(Succeed())
+		pg = reconcileOnce(r, name)
+		Expect(meta.IsStatusConditionTrue(pg.Status.Conditions, poolerCondition)).To(BeTrue())
+
+		By("replacing the pods when a setting changes")
+		before := deploy.Spec.Template.Annotations[configHashAnnotation]
+		update(func(pg *webappv1.PostgresCluster) { pg.Spec.Pooler.PoolMode = "session" })
+		Expect(k8sClient.Get(ctx, key(name+"-pooler"), deploy)).To(Succeed())
+		Expect(deploy.Spec.Template.Annotations[configHashAnnotation]).NotTo(Equal(before))
+
+		By("removing it with the field")
+		pg = update(func(pg *webappv1.PostgresCluster) { pg.Spec.Pooler = nil })
+		Expect(pg.Status.PoolerService).To(BeEmpty())
+		Expect(meta.FindStatusCondition(pg.Status.Conditions, poolerCondition)).To(BeNil())
+		for _, o := range []client.Object{&appsv1.Deployment{}, &corev1.Service{}, &corev1.Secret{}} {
+			Expect(apierrors.IsNotFound(k8sClient.Get(ctx, key(name+"-pooler"), o))).To(BeTrue())
+		}
+	})
+
+	It("applies allowedSourceRanges in PgBouncer and reports a pooler they exclude", func() {
+		const name = "pg-poolcidr"
+		DeferCleanup(cleanup, name)
+		pg := newCluster(name)
+		pg.Spec.Pooler = &webappv1.PostgresPooler{}
+		pg.Spec.AllowedSourceRanges = []string{"192.168.0.0/16"}
+		Expect(k8sClient.Create(ctx, pg)).To(Succeed())
+		p := &corev1.Pod{
+			ObjectMeta: metav1.ObjectMeta{Name: name + "-bouncer", Namespace: namespace, Labels: poolerLabels(pg)},
+			Spec:       corev1.PodSpec{Containers: []corev1.Container{{Name: "pgbouncer", Image: "operator-postgres:16"}}},
+		}
+		Expect(k8sClient.Create(ctx, p)).To(Succeed())
+		DeferCleanup(func() { _ = k8sClient.Delete(ctx, p, client.GracePeriodSeconds(0)) })
+		p.Status.PodIP = "10.42.0.9"
+		Expect(k8sClient.Status().Update(ctx, p)).To(Succeed())
+
+		r, _ := newReconciler()
+		pg = reconcileOnce(r, name)
+		Expect(meta.FindStatusCondition(pg.Status.Conditions, poolerCondition).Reason).To(Equal("SourceRangeExcluded"))
+		Expect(pg.Status.Members).To(BeEmpty(), "a PgBouncer pod is not a member")
+		cfg := &corev1.Secret{}
+		Expect(k8sClient.Get(ctx, key(name+"-pooler"), cfg)).To(Succeed())
+		Expect(string(cfg.Data["hba.conf"])).To(Equal("local all all trust\nhost all all 192.168.0.0/16 scram-sha-256\n"))
+
+		pg.Spec.AllowedSourceRanges = []string{"192.168.0.0/16", "10.42.0.0/16"}
+		Expect(k8sClient.Update(ctx, pg)).To(Succeed())
+		pg = reconcileOnce(r, name)
+		Expect(meta.FindStatusCondition(pg.Status.Conditions, poolerCondition).Reason).To(Equal("PodsNotReady"))
 	})
 
 	It("rejects a source range that is not a CIDR", func() {

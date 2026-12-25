@@ -31,6 +31,7 @@ $ kubectl scale pgc pg --replicas=5
 - **Automatic failover.** When the primary pod dies, Patroni promotes a replica in seconds and the `pg-primary` Service follows it.
 - **Scaling with `kubectl scale`.** The scale subresource is supported. Scaling down never removes the primary: it is moved to a remaining replica first.
 - **Stable endpoints.** `pg-primary` for writes, `pg-replicas` for reads.
+- **Connection pooling.** Optional PgBouncer in front of the primary, at `pg-pooler:6432`.
 - **Planned switchover.** `make switchover CANDIDATE=pg-2` moves the primary safely.
 - **Truthful health.** Every pod's role, state, replication lag and timeline in `status`, updated as Patroni reports changes.
 - **Live dashboard** on port 8082.
@@ -190,6 +191,7 @@ Replication is asynchronous: if the primary crashes, writes it had not yet sent 
 | `storage.storageClassName` | cluster default | Immutable. |
 | `resources` | none | Requests and limits of the PostgreSQL container. |
 | `allowedSourceRanges` | everywhere | CIDRs allowed to log in with a password. Changing it restarts the pods. |
+| `pooler` | none | Runs PgBouncer in front of the primary. See [Connection pooling](#connection-pooling). |
 
 | Status field | Meaning |
 |---|---|
@@ -197,8 +199,8 @@ Replication is asynchronous: if the primary crashes, writes it had not yet sent 
 | `primary` | Pod that accepts writes |
 | `readyMembers` | The primary plus the replicas streaming from it |
 | `members[]` | Per pod: role, state, ready, pod IP, node, lag in bytes, timeline |
-| `credentialsSecret`, `primaryService`, `replicasService` | Names of the generated objects |
-| `conditions` | `Available`, `Progressing`, `Degraded`, `Initialized` |
+| `credentialsSecret`, `primaryService`, `replicasService`, `poolerService` | Names of the generated objects |
+| `conditions` | `Available`, `Progressing`, `Degraded`, `Initialized`, and `PoolerReady` with a pooler |
 
 Objects the operator creates for a cluster `pg`:
 
@@ -209,6 +211,7 @@ Objects the operator creates for a cluster `pg`:
 | `Service` `pg-replicas` | Port 5432 of the replicas |
 | `Service` `pg-pods` | Headless; stable DNS names for the pods |
 | `Secret` `pg-credentials` | `username`, `password`, `replication-password`, `patroni-password`, `host`, `port` |
+| `Deployment`, `Service`, `Secret` `pg-pooler` | PgBouncer and its config; only with `spec.pooler` |
 | `ConfigMap` `pg-patroni` | Patroni's config file |
 | `ServiceAccount`, `Role`, `RoleBinding` `pg` | Lets Patroni manage its ConfigMaps and label pods |
 | `ConfigMap`s `pg-leader`, `pg-config`, … | Created by Patroni; deleted by the operator's finalizer |
@@ -248,6 +251,49 @@ The dashboard shows the target. Run `make check-max-connections` to verify
 the effective value on every member.
 
 Removing the field stops reconciliation and leaves the last Patroni value in place.
+
+### Connection pooling
+
+PgBouncer lets many clients share a few PostgreSQL connections. It runs in its own pods,
+so turning it on or off does not restart PostgreSQL. It needs an image that contains
+PgBouncer: run `make db-image` again if yours was built before this feature.
+
+```sh
+kubectl patch pgc pg --type=merge -p '{"spec":{"pooler":{}}}'
+kubectl wait pgc/pg --for=condition=PoolerReady
+```
+
+Then connect to `pg-pooler`, port `6432`, with the same user and password as before. Any
+PostgreSQL role with a password works. Give applications their own role, not `postgres`.
+
+| Field of `spec.pooler` | Default | Notes |
+|---|---|---|
+| `replicas` | `2` | PgBouncer pods, 1–16. |
+| `poolMode` | `transaction` | `session` keeps a PostgreSQL connection until the client disconnects. |
+| `defaultPoolSize` | `20` | PostgreSQL connections per pod, for each user and database. |
+| `maxClientConnections` | `1000` | Clients per pod. |
+| `resources` | none | Requests and limits of the PgBouncer container. |
+
+- **Size it.** `replicas` × `defaultPoolSize`, added up over all users and databases, must
+  stay below PostgreSQL's `max_connections` (100 unless you set `maxConnections`).
+- **Transaction mode** does not support session features: `SET`, `LISTEN`, temporary tables,
+  session advisory locks. Prepared statements of the wire protocol do work. For migrations and
+  `pg_dump`, connect to `pg-primary` directly.
+- **Failover.** Idle clients normally stay connected and their next query goes to the new primary.
+  A query that is running, or that arrives while the primary refuses connections, still
+  fails and disconnects that client, so applications must retry.
+- **`allowedSourceRanges`** applies to PgBouncer's clients too. The ranges must also include
+  the PgBouncer pods, so add the cluster's pod CIDR. `PoolerReady` says so when they do not.
+- **Reads** on replicas are not pooled; use `pg-replicas`.
+
+Changing a setting replaces the PgBouncer pods one at a time. Connected clients get 60 seconds
+to leave before they are disconnected. To see the pools:
+
+```sh
+kubectl exec deploy/pg-pooler -- psql -h /tmp -p 6432 -U postgres pgbouncer -c 'SHOW POOLS'
+```
+
+Remove `spec.pooler` to delete PgBouncer.
 
 ## Dashboard
 
@@ -299,7 +345,7 @@ cmd/main.go                 manager entry point
 internal/controller/        postgrescluster controller and the objects it builds
 internal/patroni/           Patroni config, pod status parsing, REST client
 internal/ui/                dashboard
-images/postgres/            PostgreSQL + Patroni image
+images/postgres/            PostgreSQL + Patroni + PgBouncer image
 hack/switchover.sh          make switchover
 cluster/cluster.yml         k3d cluster with the dashboard port
 config/                     Kustomize manifests (CRDs and RBAC are generated)

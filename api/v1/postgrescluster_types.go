@@ -57,6 +57,45 @@ type PostgresStorage struct {
 	StorageClassName *string `json:"storageClassName,omitempty"`
 }
 
+// PostgresPooler configures PgBouncer in front of the primary.
+type PostgresPooler struct {
+	// replicas is the number of PgBouncer pods.
+	// +optional
+	// +kubebuilder:default=2
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=16
+	Replicas int32 `json:"replicas,omitempty"`
+
+	// poolMode says when a PostgreSQL connection goes back to the pool: after
+	// every transaction, or when the client disconnects (session). Transaction
+	// pooling does not support session features such as SET, LISTEN, temporary
+	// tables and session advisory locks.
+	// +optional
+	// +kubebuilder:default=transaction
+	// +kubebuilder:validation:Enum=transaction;session
+	PoolMode string `json:"poolMode,omitempty"`
+
+	// defaultPoolSize is the number of PostgreSQL connections each PgBouncer
+	// pod may open per user and database. Keep the total over all pods, users
+	// and databases below max_connections.
+	// +optional
+	// +kubebuilder:default=20
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=10000
+	DefaultPoolSize int32 `json:"defaultPoolSize,omitempty"`
+
+	// maxClientConnections is the number of clients each PgBouncer pod accepts.
+	// +optional
+	// +kubebuilder:default=1000
+	// +kubebuilder:validation:Minimum=1
+	// +kubebuilder:validation:Maximum=50000
+	MaxClientConnections int32 `json:"maxClientConnections,omitempty"`
+
+	// resources of the PgBouncer container.
+	// +optional
+	Resources corev1.ResourceRequirements `json:"resources,omitempty"`
+}
+
 // PostgresClusterSpec defines a highly available PostgreSQL cluster running
 // in pods. Every pod runs Patroni and PostgreSQL; Patroni uses the
 // Kubernetes API to elect the primary, and the others stream from it.
@@ -108,6 +147,13 @@ type PostgresClusterSpec struct {
 	// +kubebuilder:validation:items:MaxLength=43
 	// +kubebuilder:validation:items:XValidation:rule="isCIDR(self)",message="must be a CIDR, e.g. 10.0.0.0/8"
 	AllowedSourceRanges []string `json:"allowedSourceRanges,omitempty"`
+
+	// pooler runs PgBouncer in front of the primary, reachable through the
+	// Service <name>-pooler on port 6432. Omit it to run without a pooler. The
+	// pods use the cluster's image, which must contain pgbouncer. With
+	// allowedSourceRanges set, the ranges must include the pooler's pods.
+	// +optional
+	Pooler *PostgresPooler `json:"pooler,omitempty"`
 }
 
 // PostgresMember is one pod of the cluster, as reported by Patroni.
@@ -190,13 +236,18 @@ type PostgresClusterStatus struct {
 	// +optional
 	ReplicasService string `json:"replicasService,omitempty"`
 
+	// poolerService is the Service of PgBouncer. Empty without a pooler.
+	// +optional
+	PoolerService string `json:"poolerService,omitempty"`
+
 	// observedGeneration is the most recent generation the controller acted on.
 	// +optional
 	ObservedGeneration int64 `json:"observedGeneration,omitempty"`
 
 	// conditions represent the current state of the PostgresCluster.
-	// Types: "Available", "Progressing", "Degraded", and "Initialized"
-	// (True once every member has been running).
+	// Types: "Available", "Progressing", "Degraded", "Initialized"
+	// (True once every member has been running), and "PoolerReady" (only with
+	// spec.pooler).
 	// +listType=map
 	// +listMapKey=type
 	// +optional

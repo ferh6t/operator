@@ -200,15 +200,7 @@ func podSpec(pg *webappv1.PostgresCluster, image string, existing corev1.PodSpec
 		RunAsNonRoot:        ptr.To(true),
 	}
 	// Spread the members over nodes when there are enough.
-	spec.Affinity = &corev1.Affinity{PodAntiAffinity: &corev1.PodAntiAffinity{
-		PreferredDuringSchedulingIgnoredDuringExecution: []corev1.WeightedPodAffinityTerm{{
-			Weight: 100,
-			PodAffinityTerm: corev1.PodAffinityTerm{
-				TopologyKey:   corev1.LabelHostname,
-				LabelSelector: &metav1.LabelSelector{MatchLabels: podLabels(pg)},
-			},
-		}},
-	}}
+	spec.Affinity = spreadOverNodes(podLabels(pg))
 	spec.Volumes = []corev1.Volume{{
 		Name: configVolume,
 		VolumeSource: corev1.VolumeSource{ConfigMap: &corev1.ConfigMapVolumeSource{
@@ -222,6 +214,19 @@ func podSpec(pg *webappv1.PostgresCluster, image string, existing corev1.PodSpec
 	}
 	spec.Containers = []corev1.Container{postgresContainer(pg, image, old)}
 	return spec
+}
+
+// spreadOverNodes prefers a different node for each pod with these labels.
+func spreadOverNodes(podLabels map[string]string) *corev1.Affinity {
+	return &corev1.Affinity{PodAntiAffinity: &corev1.PodAntiAffinity{
+		PreferredDuringSchedulingIgnoredDuringExecution: []corev1.WeightedPodAffinityTerm{{
+			Weight: 100,
+			PodAffinityTerm: corev1.PodAffinityTerm{
+				TopologyKey:   corev1.LabelHostname,
+				LabelSelector: &metav1.LabelSelector{MatchLabels: podLabels},
+			},
+		}},
+	}}
 }
 
 // postgresContainer runs Patroni, which runs PostgreSQL.
