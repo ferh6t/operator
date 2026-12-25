@@ -72,6 +72,7 @@ type Config struct {
 	PrimaryValue, ReplicaValue string
 	// AllowedSourceRanges may log in with a password. Empty means everywhere.
 	AllowedSourceRanges []string
+	MaxConnections      *int32
 }
 
 // Render returns Patroni's YAML config file.
@@ -91,6 +92,17 @@ func Render(c Config) ([]byte, error) {
 		hba = append(hba, "host all all "+r+" scram-sha-256")
 	}
 
+	parameters := map[string]any{
+		"wal_level":             "replica",
+		"hot_standby":           "on",
+		"wal_log_hints":         "on",
+		"max_wal_senders":       20,
+		"max_replication_slots": 20,
+		"password_encryption":   "scram-sha-256",
+	}
+	if c.MaxConnections != nil {
+		parameters["max_connections"] = *c.MaxConnections
+	}
 	cfg := map[string]any{
 		"scope": c.Scope,
 		"kubernetes": map[string]any{
@@ -114,14 +126,7 @@ func Render(c Config) ([]byte, error) {
 				"postgresql": map[string]any{
 					"use_pg_rewind": true,
 					"use_slots":     true,
-					"parameters": map[string]any{
-						"wal_level":             "replica",
-						"hot_standby":           "on",
-						"wal_log_hints":         "on",
-						"max_wal_senders":       20,
-						"max_replication_slots": 20,
-						"password_encryption":   "scram-sha-256",
-					},
+					"parameters":    parameters,
 				},
 			},
 			"initdb": []any{map[string]any{"encoding": "UTF8"}, "data-checksums"},
@@ -182,6 +187,9 @@ func IsPrimary(role string) bool {
 
 // Client calls Patroni's REST API.
 type Client interface {
+	Inspect(ctx context.Context, host string) (Instance, error)
+	RestartPending(ctx context.Context, host, password, role string) error
+	EnsureMaxConnections(ctx context.Context, host, password string, limit int32) error
 	// Switchover moves the primary from leader to candidate. host is the
 	// address of any member.
 	Switchover(ctx context.Context, host, password, leader, candidate string) error
@@ -192,19 +200,91 @@ type HTTPClient struct {
 	HTTP *http.Client
 }
 
+// EnsureMaxConnections patches only the requested parameter in Patroni's dynamic
+// configuration. Patroni accepts both numbers and strings for this setting.
+func (c *HTTPClient) EnsureMaxConnections(ctx context.Context, host, password string, limit int32) error {
+	reply, err := c.request(ctx, host, password, http.MethodGet, "/config", nil)
+	if err != nil {
+		return err
+	}
+	var config struct {
+		Postgresql struct {
+			Parameters struct {
+				MaxConnections json.Number `json:"max_connections"`
+			} `json:"parameters"`
+		} `json:"postgresql"`
+	}
+	if err := json.Unmarshal(reply, &config); err != nil {
+		return err
+	}
+	if current, err := config.Postgresql.Parameters.MaxConnections.Int64(); err == nil && current == int64(limit) {
+		return nil
+	}
+	body := fmt.Appendf(nil, `{"postgresql":{"parameters":{"max_connections":%d}}}`, limit)
+	_, err = c.request(ctx, host, password, http.MethodPatch, "/config", body)
+	return err
+}
+
+// Instance contains live PostgreSQL state from Patroni's /patroni endpoint.
+type Instance struct {
+	State            string `json:"state"`
+	Role             string `json:"role"`
+	ReplicationState string `json:"replication_state"`
+	Paused           bool   `json:"pause"`
+	LastSeen         int64  `json:"dcs_last_seen"`
+	Patroni          struct {
+		Scope string `json:"scope"`
+		Name  string `json:"name"`
+	} `json:"patroni"`
+	Pending bool              `json:"pending_restart"`
+	Reasons map[string]Change `json:"pending_restart_reason"`
+}
+
+type Change struct {
+	Old string `json:"old_value"`
+	New string `json:"new_value"`
+}
+
+func (c *HTTPClient) Inspect(ctx context.Context, host string) (Instance, error) {
+	var instance Instance
+	reply, err := c.request(ctx, host, "", http.MethodGet, "/patroni", nil)
+	if err != nil {
+		return instance, err
+	}
+	err = json.Unmarshal(reply, &instance)
+	return instance, err
+}
+
+// RestartPending asks Patroni to recheck the role and pending flag at execution.
+func (c *HTTPClient) RestartPending(ctx context.Context, host, password, role string) error {
+	body, err := json.Marshal(map[string]any{"role": role, "restart_pending": true})
+	if err != nil {
+		return err
+	}
+	_, err = c.request(ctx, host, password, http.MethodPost, "/restart", body)
+	return err
+}
+
 // Switchover implements Client.
 func (c *HTTPClient) Switchover(ctx context.Context, host, password, leader, candidate string) error {
 	body, err := json.Marshal(map[string]string{"leader": leader, "candidate": candidate})
 	if err != nil {
 		return err
 	}
-	url := fmt.Sprintf("http://%s:%d/switchover", host, APIPort)
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, url, bytes.NewReader(body))
+	_, err = c.request(ctx, host, password, http.MethodPost, "/switchover", body)
+	return err
+}
+
+func (c *HTTPClient) request(ctx context.Context, host, password, method, path string, body []byte) ([]byte, error) {
+	url := fmt.Sprintf("http://%s:%d%s", host, APIPort, path)
+	req, err := http.NewRequestWithContext(ctx, method, url, bytes.NewReader(body))
 	if err != nil {
-		return err
+		return nil, err
 	}
 	req.Header.Set("Content-Type", "application/json")
-	req.SetBasicAuth(APIUser, password)
+	if password != "" {
+		req.SetBasicAuth(APIUser, password)
+	}
 
 	hc := c.HTTP
 	if hc == nil {
@@ -212,13 +292,15 @@ func (c *HTTPClient) Switchover(ctx context.Context, host, password, leader, can
 	}
 	resp, err := hc.Do(req)
 	if err != nil {
-		return fmt.Errorf("asking Patroni to switch over from %s to %s: %w", leader, candidate, err)
+		return nil, err
 	}
 	defer func() { _ = resp.Body.Close() }()
-	reply, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
-	if resp.StatusCode != http.StatusOK {
-		return fmt.Errorf("patroni refused the switchover from %s to %s (HTTP %d): %s",
-			leader, candidate, resp.StatusCode, strings.TrimSpace(string(reply)))
+	reply, err := io.ReadAll(io.LimitReader(resp.Body, 1<<20))
+	if err != nil {
+		return nil, err
 	}
-	return nil
+	if resp.StatusCode != http.StatusOK {
+		return nil, fmt.Errorf("patroni %s %s (HTTP %d): %s", method, path, resp.StatusCode, strings.TrimSpace(string(reply)))
+	}
+	return reply, nil
 }

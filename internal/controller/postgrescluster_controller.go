@@ -193,6 +193,16 @@ func (r *PostgresClusterReconciler) reconcile(ctx context.Context, req ctrl.Requ
 		l.Error(err, "Failed to reconcile StatefulSet")
 		return r.degraded(ctx, pg, "StatefulSetError", err)
 	}
+	if pg.Spec.MaxConnections != nil && waiting == "" {
+		waiting, err = r.reconcileConnections(ctx, pg, sts, creds[credPatroniKey])
+		if err != nil {
+			meta.RemoveStatusCondition(&pg.Status.Conditions, restartCondition)
+			return r.degraded(ctx, pg, "ConnectionLimitError", err)
+		}
+	}
+	if waiting == "" || pg.Spec.MaxConnections == nil {
+		meta.RemoveStatusCondition(&pg.Status.Conditions, restartCondition)
+	}
 	return r.report(ctx, pg, len(pods), replicas, waiting)
 }
 
@@ -281,6 +291,10 @@ func (r *PostgresClusterReconciler) report(ctx context.Context, pg *webappv1.Pos
 		setPGCondition(pg, "Initialized", metav1.ConditionTrue, "Running", "Every member has been running at least once")
 		meta.RemoveStatusCondition(&pg.Status.Conditions, "Degraded")
 		after = pgHealthInterval
+		if waiting != "" {
+			setPGCondition(pg, "Progressing", metav1.ConditionTrue, "UpdatingConnections", waiting)
+			after = pgWaitInterval
+		}
 	case scaling:
 		// Adding or removing members: the database keeps serving.
 		pg.Status.Phase = webappv1.PostgresPhaseScaling
@@ -453,7 +467,7 @@ func (r *PostgresClusterReconciler) ensureCredentials(ctx context.Context, pg *w
 // ensureConfig writes Patroni's config file into a ConfigMap and returns its
 // hash, which goes on the pod template so a change restarts the pods.
 func (r *PostgresClusterReconciler) ensureConfig(ctx context.Context, pg *webappv1.PostgresCluster) (string, error) {
-	data, err := patroni.Render(patroni.Config{
+	cfg := patroni.Config{
 		Scope:               pg.Name,
 		Labels:              map[string]string{patroniNameLabel: patroniNameValue},
 		ScopeLabel:          webappv1.PostgresClusterLabel,
@@ -461,7 +475,17 @@ func (r *PostgresClusterReconciler) ensureConfig(ctx context.Context, pg *webapp
 		PrimaryValue:        webappv1.RolePrimary,
 		ReplicaValue:        webappv1.RoleReplica,
 		AllowedSourceRanges: pg.Spec.AllowedSourceRanges,
-	})
+	}
+	// Bootstrap-only changes must not trigger an unordered StatefulSet restart.
+	data, err := patroni.Render(cfg)
+	if err != nil {
+		return "", err
+	}
+	sum := sha256.Sum256(data)
+	if pg.Spec.MaxConnections != nil {
+		cfg.MaxConnections = pg.Spec.MaxConnections
+		data, err = patroni.Render(cfg)
+	}
 	if err != nil {
 		return "", err
 	}
@@ -473,7 +497,6 @@ func (r *PostgresClusterReconciler) ensureConfig(ctx context.Context, pg *webapp
 	}); err != nil {
 		return "", err
 	}
-	sum := sha256.Sum256(data)
 	return hex.EncodeToString(sum[:8]), nil
 }
 

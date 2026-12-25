@@ -126,3 +126,76 @@ func TestSwitchover(t *testing.T) {
 		}
 	}
 }
+
+func TestEnsureMaxConnections(t *testing.T) {
+	var patches int
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		user, pass, ok := r.BasicAuth()
+		if !ok || user != APIUser || pass != "secret" || r.URL.Path != "/config" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		switch r.Method {
+		case http.MethodGet:
+			_, _ = w.Write([]byte(`{"postgresql":{"parameters":{"max_connections":"200"}}}`))
+		case http.MethodPatch:
+			var body json.RawMessage
+			if json.NewDecoder(r.Body).Decode(&body) != nil || string(body) != `{"postgresql":{"parameters":{"max_connections":150}}}` {
+				w.WriteHeader(http.StatusBadRequest)
+				return
+			}
+			patches++
+		}
+	}))
+	defer srv.Close()
+	u, _ := url.Parse(srv.URL)
+	dialer := &net.Dialer{}
+	c := &HTTPClient{HTTP: &http.Client{Transport: &http.Transport{
+		DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			return dialer.DialContext(ctx, network, u.Host)
+		},
+	}}}
+	for _, limit := range []int32{200, 150} {
+		if err := c.EnsureMaxConnections(t.Context(), "localhost", "secret", limit); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if patches != 1 {
+		t.Fatalf("got %d patches", patches)
+	}
+}
+
+func TestPendingRestart(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method + " " + r.URL.Path {
+		case "GET /patroni":
+			_, _ = w.Write([]byte(`{"pending_restart":true,"pending_restart_reason":{"max_connections":{"old_value":"500","new_value":"400"}}}`))
+		case "POST /restart":
+			user, pass, ok := r.BasicAuth()
+			var options struct {
+				Role    string `json:"role"`
+				Pending bool   `json:"restart_pending"`
+			}
+			if !ok || user != APIUser || pass != "secret" || json.NewDecoder(r.Body).Decode(&options) != nil ||
+				!options.Pending || options.Role != "primary" {
+				w.WriteHeader(http.StatusBadRequest)
+			}
+		default:
+			w.WriteHeader(http.StatusNotFound)
+		}
+	}))
+	defer srv.Close()
+	dialer := &net.Dialer{}
+	c := &HTTPClient{HTTP: &http.Client{Transport: &http.Transport{
+		DialContext: func(ctx context.Context, network, _ string) (net.Conn, error) {
+			return dialer.DialContext(ctx, network, srv.Listener.Addr().String())
+		},
+	}}}
+	live, err := c.Inspect(t.Context(), "localhost")
+	if err != nil || !live.Pending || live.Reasons["max_connections"] != (Change{Old: "500", New: "400"}) {
+		t.Fatalf("unexpected restart state %+v: %v", live, err)
+	}
+	if err := c.RestartPending(t.Context(), "localhost", "secret", "primary"); err != nil {
+		t.Fatal(err)
+	}
+}

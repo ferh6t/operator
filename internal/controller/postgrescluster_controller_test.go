@@ -20,6 +20,7 @@ import (
 	"context"
 	"fmt"
 	"sync"
+	"time"
 
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -41,9 +42,26 @@ import (
 
 // fakePatroni records switchovers instead of calling Patroni.
 type fakePatroni struct {
-	mu    sync.Mutex
-	calls []string
-	err   error
+	mu       sync.Mutex
+	live     map[string]patroni.Instance
+	restarts []string
+	limit    int32
+	calls    []string
+	err      error
+}
+
+func (f *fakePatroni) Inspect(_ context.Context, host string) (patroni.Instance, error) {
+	return f.live[host], f.err
+}
+
+func (f *fakePatroni) RestartPending(_ context.Context, host, _, role string) error {
+	f.restarts = append(f.restarts, host+" "+role)
+	return f.err
+}
+
+func (f *fakePatroni) EnsureMaxConnections(_ context.Context, _, _ string, limit int32) error {
+	f.limit = limit
+	return f.err
 }
 
 func (f *fakePatroni) Switchover(_ context.Context, host, password, leader, candidate string) error {
@@ -375,6 +393,77 @@ var _ = Describe("PostgresCluster Controller", func() {
 		Expect(fp.calls).To(BeEmpty())
 		Expect(*statefulSet(name).Spec.Replicas).To(Equal(int32(3)))
 		Expect(meta.FindStatusCondition(pg.Status.Conditions, "Progressing").Message).To(ContainSubstring("Waiting for a caught-up replica"))
+	})
+
+	DescribeTable("restarts one healthy member at a time for max_connections", func(old string, order []int) {
+		const name = "pg-roll"
+		DeferCleanup(cleanup, name)
+		pg := newCluster(name)
+		limit := int32(200)
+		pg.Spec.MaxConnections = &limit
+		Expect(k8sClient.Create(ctx, pg)).To(Succeed())
+		r, fp := newReconciler()
+		reconcileOnce(r, name)
+		sts := statefulSet(name)
+		sts.Status.ObservedGeneration = sts.Generation
+		sts.Status.ReadyReplicas = 3
+		sts.Status.Replicas = 3
+		Expect(k8sClient.Status().Update(ctx, sts)).To(Succeed())
+		fp.live = map[string]patroni.Instance{}
+		for i, role := range []string{"replica", "primary", "replica"} {
+			pod(name, i, role, 5000, true)
+			live := patroni.Instance{State: "running", Role: role, ReplicationState: "streaming", LastSeen: time.Now().Unix(), Pending: true,
+				Reasons: map[string]patroni.Change{"max_connections": {Old: old, New: "200"}}}
+			live.Patroni.Name = fmt.Sprintf("%s-%d", name, i)
+			live.Patroni.Scope = name
+			fp.live[fmt.Sprintf("10.42.0.%d", i+1)] = live
+		}
+		for step, i := range order {
+			host := fmt.Sprintf("10.42.0.%d", i+1)
+			live := fp.live[host]
+			pg = reconcileOnce(r, name)
+			Expect(fp.restarts).To(HaveLen(step))
+			condition := meta.FindStatusCondition(pg.Status.Conditions, restartCondition)
+			Expect(condition).NotTo(BeNil())
+			condition.LastTransitionTime = metav1.NewTime(time.Now().Add(-time.Minute))
+			Expect(k8sClient.Status().Update(ctx, pg)).To(Succeed())
+			reconcileOnce(r, name)
+			Expect(fp.restarts).To(HaveLen(step + 1))
+			Expect(fp.restarts[step]).To(Equal(host + " " + live.Role))
+			live.State = "starting"
+			fp.live[host] = live
+			pg = reconcileOnce(r, name)
+			Expect(meta.FindStatusCondition(pg.Status.Conditions, restartCondition)).To(BeNil())
+			live.State = "running"
+			live.Reasons = map[string]patroni.Change{"shared_buffers": {}}
+			fp.live[host] = live
+		}
+		pg = reconcileOnce(r, name)
+		Expect(meta.FindStatusCondition(pg.Status.Conditions, restartCondition)).To(BeNil())
+		Expect(fp.restarts).To(HaveLen(3))
+	}, Entry("increase", "100", []int{0, 2, 1}), Entry("decrease", "500", []int{1, 0, 2}))
+
+	It("validates and reconciles maxConnections without rolling the StatefulSet", func() {
+		const name = "pg-limit"
+		DeferCleanup(cleanup, name)
+		pg := newCluster(name)
+		limit := int32(24)
+		pg.Spec.MaxConnections = &limit
+		Expect(apierrors.IsInvalid(k8sClient.Create(ctx, pg))).To(BeTrue())
+		limit = 200
+		Expect(k8sClient.Create(ctx, pg)).To(Succeed())
+		r, fp := newReconciler()
+		pg = reconcileOnce(r, name)
+		cm := &corev1.ConfigMap{}
+		Expect(k8sClient.Get(ctx, key(name+"-patroni"), cm)).To(Succeed())
+		Expect(cm.Data[patroni.ConfigFile]).To(ContainSubstring("max_connections: 200"))
+		before := statefulSet(name).Spec.Template.Annotations[configHashAnnotation]
+		pod(name, 0, webappv1.RolePrimary, 5000, true)
+		*pg.Spec.MaxConnections = 150
+		Expect(k8sClient.Update(ctx, pg)).To(Succeed())
+		reconcileOnce(r, name)
+		Expect(fp.limit).To(Equal(int32(150)))
+		Expect(statefulSet(name).Spec.Template.Annotations[configHashAnnotation]).To(Equal(before))
 	})
 
 	It("restarts the pods when the config changes", func() {

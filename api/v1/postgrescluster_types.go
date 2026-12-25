@@ -70,6 +70,13 @@ type PostgresClusterSpec struct {
 	// +kubebuilder:validation:Maximum=16
 	Replicas int32 `json:"replicas,omitempty"`
 
+	// maxConnections sets PostgreSQL max_connections per member. Changes require
+	// a PostgreSQL restart. Omit to leave the Patroni setting unmanaged.
+	// +optional
+	// +kubebuilder:validation:Minimum=25
+	// +kubebuilder:validation:Maximum=10000
+	MaxConnections *int32 `json:"maxConnections,omitempty"`
+
 	// postgresVersion is the PostgreSQL major version.
 	// +optional
 	// +kubebuilder:default="16"

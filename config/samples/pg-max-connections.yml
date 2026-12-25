@@ -1,0 +1,8 @@
+# Apply to an existing pg cluster with --server-side --field-manager=pg-connections.
+apiVersion: webapp.ferh6t.github.io/v1
+kind: PostgresCluster
+metadata:
+  name: pg
+  namespace: default
+spec:
+  maxConnections: 200

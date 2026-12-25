@@ -214,6 +214,45 @@ scale: ## Change the number of members of a PostgresCluster. REPLICAS=5, CLUSTER
 	"$(KUBECTL)" -n "$$ns" scale postgrescluster "$$name" --replicas=$(REPLICAS) && \
 	echo "Scaling $$ns/$$name to $(REPLICAS) members. Watch it with: kubectl -n $$ns get pgc $$name -w"
 
+.PHONY: k3d-deploy
+k3d-deploy: ## Build and deploy the current operator and CRDs to the active local k3d cluster.
+	@test "$$("$(KUBECTL)" config current-context)" = "k3d-$(K3D_CLUSTER)" || { echo "Select context k3d-$(K3D_CLUSTER) first"; exit 1; }
+	@image="operator:dev-$$(date +%s)"; \
+	$(MAKE) docker-build IMG="$$image"; \
+	k3d image import "$$image" -c "$(K3D_CLUSTER)"; \
+	$(MAKE) deploy IMG="$$image"; \
+	"$(KUBECTL)" -n operator-system rollout status deploy/operator-controller-manager --timeout=180s
+
+##@ PostgreSQL connection limits
+
+.PHONY: apply-max-connections
+apply-max-connections: ## Set MAX_CONNECTIONS=300 or use the YAML default. CLUSTER=pg, NAMESPACE=default, DRY_RUN=1.
+	@limit="$${MAX_CONNECTIONS-$$(awk '$$1 == "maxConnections:" {print $$2}' config/samples/pg-max-connections.yml)}"; \
+	[[ "$$limit" =~ ^[1-9][0-9]{1,4}$$ ]] && (( limit >= 25 && limit <= 10000 )) || \
+		{ echo "MAX_CONNECTIONS must be an integer from 25 to 10000" >&2; exit 1; }; \
+	"$(KUBECTL)" -n "$(or $(NAMESPACE),default)" patch pgc "$(or $(CLUSTER),pg)" \
+		--type=merge --field-manager=pg-connections -p '{"spec":{"maxConnections":'$$limit'}}' \
+		$(if $(filter 1,$(DRY_RUN)),--dry-run=server) \
+		-o jsonpath='Requested maxConnections: {.spec.maxConnections}{"\n"}'
+	@echo "The controller restarts affected members automatically. Monitor with make check-max-connections."
+
+.PHONY: check-max-connections
+check-max-connections: ## Show requested, Patroni and effective limits for each PostgreSQL member.
+	@name="$(or $(CLUSTER),pg)"; ns="$(or $(NAMESPACE),default)"; \
+	k() { "$(KUBECTL)" -n "$$ns" "$$@"; }; \
+	k get pgc "$$name" -o jsonpath='Requested: {.spec.maxConnections}{"\n"}'; \
+	primary=$$(k get pgc "$$name" -o jsonpath='{.status.primary}'); \
+	test -n "$$primary" || { echo "No primary available"; exit 1; }; \
+	config=$$(k exec "$$primary" -- patronictl -c /etc/patroni/patroni.yml show-config "$$name"); \
+	echo "$$config" | awk '/^[[:space:]]*max_connections:/ {v=$$2} END {print "Patroni:", v ? v : "unset"}'; \
+	members=$$(k get pgc "$$name" -o jsonpath='{.status.members[*].name}'); \
+	for member in $$members; do \
+		printf '%s: ' "$$member"; \
+		k exec "$$member" -- psql -U postgres -Atc 'SHOW max_connections'; \
+	done
+
+##@ PostgreSQL operations
+
 .PHONY: db-forward
 db-forward: ## Make the primary of a PostgresCluster reachable on localhost (pgAdmin, psql). CLUSTER=pg, NAMESPACE=default, PORT=15432.
 	@ns="$(or $(NAMESPACE),default)"; name="$(or $(CLUSTER),pg)"; port="$(or $(PORT),15432)"; \

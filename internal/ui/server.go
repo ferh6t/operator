@@ -53,6 +53,7 @@ type postgresView struct {
 	CreatedAt           time.Time                      `json:"createdAt"`
 	Deleting            bool                           `json:"deleting"`
 	Replicas            int32                          `json:"replicas"`
+	MaxConnections      *int32                         `json:"maxConnections,omitempty"`
 	PostgresVersion     string                         `json:"postgresVersion"`
 	Image               string                         `json:"image"`
 	Storage             string                         `json:"storage"`
@@ -128,6 +129,7 @@ func (s *Server) listPostgres(ctx context.Context, last map[string]Event, listEr
 			Deleting:            pg.DeletionTimestamp != nil,
 			Replicas:            pg.Spec.Replicas,
 			PostgresVersion:     pg.Spec.PostgresVersion,
+			MaxConnections:      pg.Spec.MaxConnections,
 			Image:               pg.Spec.Image,
 			Storage:             storage(pg.Spec.Storage.Size),
 			AllowedSourceRanges: pg.Spec.AllowedSourceRanges,

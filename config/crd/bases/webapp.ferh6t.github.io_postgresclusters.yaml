@@ -81,6 +81,14 @@ spec:
                   --postgres-image flag with postgresVersion as the tag, e.g.
                   operator-postgres:16. Build it with `make db-image`.
                 type: string
+              maxConnections:
+                description: |-
+                  maxConnections sets PostgreSQL max_connections per member. Changes require
+                  a PostgreSQL restart. Omit to leave the Patroni setting unmanaged.
+                format: int32
+                maximum: 10000
+                minimum: 25
+                type: integer
               postgresVersion:
                 default: "16"
                 description: postgresVersion is the PostgreSQL major version.

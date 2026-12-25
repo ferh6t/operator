@@ -183,6 +183,7 @@ Replication is asynchronous: if the primary crashes, writes it had not yet sent 
 | Spec field | Default | Notes |
 |---|---|---|
 | `replicas` | `3` | 1–16 pods. Changed by `kubectl scale`. |
+| `maxConnections` | unmanaged | 25–10,000 PostgreSQL connections per member, including reserved slots. |
 | `postgresVersion` | `"16"` | `14`, `15`, `16` or `17`. Immutable. Picks the image tag. |
 | `image` | `<--postgres-image>:<postgresVersion>` | Image with PostgreSQL and Patroni. |
 | `storage.size` | `1Gi` | Volume of each member. |
@@ -211,6 +212,42 @@ Objects the operator creates for a cluster `pg`:
 | `ConfigMap` `pg-patroni` | Patroni's config file |
 | `ServiceAccount`, `Role`, `RoleBinding` `pg` | Lets Patroni manage its ConfigMaps and label pods |
 | `ConfigMap`s `pg-leader`, `pg-config`, … | Created by Patroni; deleted by the operator's finalizer |
+
+### Connection limits
+
+For the local k3d cluster, run `make k3d-deploy` if the deployed operator predates
+this feature. Pass `MAX_CONNECTIONS` (25–10,000) to update only the connection
+limit on an existing cluster. Omit it to use the value in
+`config/samples/pg-max-connections.yml` (200). The target defaults to
+`CLUSTER=pg NAMESPACE=default`.
+
+```sh
+make apply-max-connections MAX_CONNECTIONS=300 DRY_RUN=1
+make apply-max-connections MAX_CONNECTIONS=300
+make check-max-connections
+```
+
+Set `spec.maxConnections` before creating a cluster to apply the limit at bootstrap.
+On an existing cluster, first check the current limit and size the change for the
+memory available per pod. For example, to request 200 connections per member, run
+
+```sh
+kubectl exec pg-0 -- psql -U postgres -Atc 'SHOW max_connections'
+kubectl patch pgc pg --type=merge -p '{"spec":{"maxConnections":200}}'
+kubectl exec pg-0 -- patronictl -c /etc/patroni/patroni.yml show-config pg
+kubectl exec pg-0 -- patronictl -c /etc/patroni/patroni.yml list
+```
+
+The operator updates Patroni and automatically restarts PostgreSQL one member
+at a time. Schedule changes during maintenance. Each restart disconnects clients
+on that member, and restarting the primary briefly interrupts writes.
+For increases, replicas restart first. For decreases, the primary restarts first.
+The controller waits for a stable candidate and checks readiness and streaming
+between restarts. A restart also applies other pending settings on that member.
+The dashboard shows the target. Run `make check-max-connections` to verify
+the effective value on every member.
+
+Removing the field stops reconciliation and leaves the last Patroni value in place.
 
 ## Dashboard
 

@@ -11,6 +11,8 @@ spec:
   # Cannot be changed later. The image operator-postgres:<version> is built
   # with: make db-image PG_VERSION=16
   postgresVersion: "16"
+  # Optional per-member limit. Changing it requires PostgreSQL restarts.
+  # maxConnections: 200
   storage:
     size: 1Gi
   resources:
